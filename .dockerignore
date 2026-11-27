@@ -1,0 +1,15 @@
+.git
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache
+**/.venv
+**/.parity
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+package-lock.json
+test-results
+playwright-report

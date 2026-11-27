@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "fairlearn-metrics",
+      "title": "Common fairness metrics",
+      "url": "https://fairlearn.org/v0.11/user_guide/assessment/common_fairness_metrics.html",
+      "section": "Demographic parity and equalized odds",
+      "date": "Fairlearn 0.11",
+      "tags": ["selection", "method"]
+    },
+    {
+      "id": "equality-of-opportunity",
+      "title": "Equality of Opportunity in Supervised Learning",
+      "url": "https://arxiv.org/abs/1610.02413",
+      "section": "Definitions 2.1–2.2",
+      "date": "2016",
+      "tags": ["errors"]
+    },
+    {
+      "id": "fairlearn-intervals",
+      "title": "Confidence interval estimation",
+      "url": "https://fairlearn.org/v0.11/user_guide/assessment/confidence_interval_estimation.html",
+      "section": "Bootstrap confidence intervals",
+      "date": "Fairlearn 0.11",
+      "tags": ["uncertainty"]
+    }
+  ]
+}

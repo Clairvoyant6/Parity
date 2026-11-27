@@ -1,144 +1,90 @@
-from __future__ import annotations
-
-import csv
+from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 
+from app.core.errors import AuditError
+from app.services.csv_input import inspect_csv
 
-_DATASET_DEFINITIONS = [
-    {
-        "dataset_id": "adult-income",
-        "name": "UCI Adult Income",
-        "filename": "adult-income.csv",
-        "description": "Census income prediction dataset for employment and income fairness checks.",
-        "domain": "hiring",
-        "suggested_target_column": "income_over_50k",
-        "suggested_sensitive_columns": ["sex", "race"],
-    },
-    {
-        "dataset_id": "compas-scores-two-years",
-        "name": "COMPAS Recidivism",
-        "filename": "compas-scores-two-years.csv",
-        "description": "Criminal justice risk scoring dataset commonly used for bias audits.",
-        "domain": "criminal_justice",
-        "suggested_target_column": "two_year_recid",
-        "suggested_sensitive_columns": ["race", "sex"],
-    },
-    {
-        "dataset_id": "german-credit",
-        "name": "German Credit",
-        "filename": "german-credit.csv",
-        "description": "Credit approval dataset for lending fairness analysis.",
-        "domain": "lending",
-        "suggested_target_column": "approved",
-        "suggested_sensitive_columns": ["age_group", "foreign_worker"],
-    },
-    {
-        "dataset_id": "heart-disease",
-        "name": "Heart Disease Risk",
-        "filename": "heart-disease.csv",
-        "description": "Clinical risk prediction dataset for healthcare fairness checks.",
-        "domain": "healthcare",
-        "suggested_target_column": "high_risk",
-        "suggested_sensitive_columns": ["sex", "age"],
-    },
-    {
-        "dataset_id": "student-performance",
-        "name": "Student Performance",
-        "filename": "student-performance.csv",
-        "description": "Education outcome dataset for opportunity and access analysis.",
-        "domain": "education",
-        "suggested_target_column": "passed",
-        "suggested_sensitive_columns": ["socioeconomic_status"],
-    },
-    {
-        "dataset_id": "resume-screening",
-        "name": "Resume Screening",
-        "filename": "resume-screening.csv",
-        "description": "Synthetic hiring-screening dataset for interview selection fairness checks.",
-        "domain": "hiring",
-        "suggested_target_column": "interviewed",
-        "suggested_sensitive_columns": ["gender", "ethnicity"],
-    },
-    {
-        "dataset_id": "mortgage-approval",
-        "name": "Mortgage Approval",
-        "filename": "mortgage-approval.csv",
-        "description": "Synthetic mortgage approval dataset with credit, income, and demographic attributes.",
-        "domain": "lending",
-        "suggested_target_column": "approved",
-        "suggested_sensitive_columns": ["race", "age_band"],
-    },
-    {
-        "dataset_id": "sepsis-triage",
-        "name": "Sepsis Triage",
-        "filename": "sepsis-triage.csv",
-        "description": "Synthetic clinical triage dataset for high-priority care allocation audits.",
-        "domain": "healthcare",
-        "suggested_target_column": "high_priority",
-        "suggested_sensitive_columns": ["sex", "race", "insurance_type"],
-    },
-    {
-        "dataset_id": "scholarship-awards",
-        "name": "Scholarship Awards",
-        "filename": "scholarship-awards.csv",
-        "description": "Synthetic education funding dataset for first-generation and income-band fairness analysis.",
-        "domain": "education",
-        "suggested_target_column": "awarded",
-        "suggested_sensitive_columns": ["first_gen", "income_band"],
-    },
-    {
-        "dataset_id": "fraud-review",
-        "name": "Fraud Manual Review",
-        "filename": "fraud-review.csv",
-        "description": "Synthetic transaction-review dataset for operational fairness across regions and language groups.",
-        "domain": "general",
-        "suggested_target_column": "manual_review",
-        "suggested_sensitive_columns": ["region", "language_group"],
-    },
+ROOT = Path(__file__).resolve().parents[3]
+COMPAS_URL = "https://github.com/propublica/compas-analysis/tree/bafff5da3f2e45eca6c2d5055faad269defd135a"
+COMPAS_METHOD = "https://www.propublica.org/article/how-we-analyzed-the-compas-recidivism-algorithm"
+
+# Names describe the bundled teaching files. Upstream identity is asserted only when verified.
+DEFINITIONS = [
+    ("adult-income", "Adult Income Example", "hiring", "income_over_50k", ["sex", "race"], "Income over 50,000", "neutral"),
+    ("compas-scores-two-years", "COMPAS Score Audit", "criminal_justice", "two_year_recid", ["race", "sex"], "Flagged at medium or high risk", "adverse"),
+    ("german-credit", "Credit Approval Example", "lending", "approved", ["age_group", "foreign_worker"], "Approved for credit", "favorable"),
+    ("heart-disease", "Heart Disease Risk Example", "healthcare", "high_risk", ["sex", "age"], "Flagged as high risk", "neutral"),
+    ("student-performance", "Student Performance Example", "education", "passed", ["socioeconomic_status"], "Passed", "favorable"),
+    ("resume-screening", "Resume Screening Example", "hiring", "interviewed", ["gender", "ethnicity"], "Invited to interview", "favorable"),
+    ("mortgage-approval", "Mortgage Approval Example", "lending", "approved", ["race", "age_band"], "Approved for a mortgage", "favorable"),
+    ("sepsis-triage", "Sepsis Triage Example", "healthcare", "high_priority", ["sex", "race", "insurance_type"], "Assigned high priority", "neutral"),
+    ("scholarship-awards", "Scholarship Awards Example", "education", "awarded", ["first_gen", "income_band"], "Awarded a scholarship", "favorable"),
+    ("fraud-review", "Fraud Review Example", "general", "manual_review", ["region", "language_group"], "Referred for manual review", "adverse"),
 ]
+CATALOGUE_FILES = {f"{entry[0]}.csv" for entry in DEFINITIONS}
 
 
-def _project_root() -> Path:
-    return Path(__file__).resolve().parents[3]
+def dataset_path(filename):
+    if filename not in CATALOGUE_FILES:
+        return None
+    source = ROOT / "public" / "datasets"
+    deployed = ROOT / "dist" / "datasets"
+    candidate = (source if source.is_dir() else deployed) / filename
+    return candidate if candidate.is_file() else None
 
 
-def _dataset_directories() -> list[Path]:
-    project_root = _project_root()
-    return [
-        project_root / "public" / "datasets",
-        project_root / "backend" / "datasets",
-    ]
+@lru_cache(maxsize=32)
+def profile_file(path, modified_ns, size):
+    data = path.read_bytes()
+    frame, _ = inspect_csv(data)
+    return frame.columns.tolist(), len(frame), int(frame.duplicated().sum()), sha256(data).hexdigest()
 
 
-def _find_dataset_file(filename: str) -> Path | None:
-    for directory in _dataset_directories():
-        candidate = directory / filename
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _read_columns(path: Path) -> list[str]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle)
-        return next(reader, [])
-
-
-def get_dataset_catalog() -> list[dict]:
+def get_dataset_catalog():
     catalog = []
-    for definition in _DATASET_DEFINITIONS:
-        file_path = _find_dataset_file(definition["filename"])
-        available_columns = _read_columns(file_path) if file_path else []
-        catalog.append(
-            {
-                **definition,
-                "download_url": f"/datasets/{definition['filename']}",
-                "available_columns": available_columns,
-                "metadata": {
-                    "format": "csv",
-                    "source": "public/datasets",
-                    "column_count": len(available_columns),
-                },
-            }
-        )
+    for key, name, domain, target, protected, event, direction in DEFINITIONS:
+        filename = f"{key}.csv"
+        path = dataset_path(filename)
+        if path is None:
+            continue
+        try:
+            info = path.stat()
+            columns, rows, repeats, digest = profile_file(path, info.st_mtime_ns, info.st_size)
+        except (AuditError, OSError):
+            continue
+        if not {target, *protected} <= set(columns):
+            continue
+        compas = key == "compas-scores-two-years"
+        bands = {"age": [30, 45, 60, 75]} if key == "heart-disease" else {}
+        catalog.append({
+            "dataset_id": key, "name": name, "filename": filename, "domain": domain,
+            "description": "Published COMPAS scores with two-year observed recidivism in the filtered teaching cohort."
+                           if compas else f"Bundled teaching example for reviewing {event.lower()} by group.",
+            "download_url": f"/datasets/{filename}", "available_columns": columns,
+            "suggested_target_column": target, "suggested_sensitive_columns": protected,
+            "suggested_event_name": event, "suggested_event_direction": direction, "suggested_positive_label": "1",
+            "suggested_mode": "decisions" if compas else "outcomes",
+            "suggested_score_column": "decile_score" if compas else None,
+            "suggested_score_threshold": 5 if compas else None, "suggested_group_bands": bands,
+            "metadata": {"format": "csv", "version": "parity-compas-1" if compas else "parity-teaching-1",
+                         "source": COMPAS_URL if compas else None, "methodology": COMPAS_METHOD if compas else None,
+                         "redistribution": "Upstream redistribution terms unverified. Included for local review only."
+                                           if compas else "Provenance and redistribution terms are unverified.",
+                         "row_grain": "Published assessment record" if compas else "One row per record in the teaching file",
+                         "cohort": ("Screening within ±30 days of arrest, known matching charge and recidivism status, "
+                                    "valid decile 1–10, and complete race, sex and two-year result.") if compas else None,
+                         "outcome_meaning": "Source indicator for new arrest within two years (1)" if compas else event + " (1)",
+                         "transformation": "Cohort filter and four-column projection; identifiers and dates removed."
+                                           if compas else "Existing bundled columns and rows.",
+                         "checksum_sha256": digest, "row_count": rows, "column_count": len(columns),
+                         "duplicate_value_rows": repeats, "columns": columns},
+        })
     return catalog
+
+
+def audit_provenance(filename, fingerprint):
+    for item in get_dataset_catalog():
+        if item["filename"] == filename and item["metadata"]["checksum_sha256"] == fingerprint:
+            return {"kind": "teaching dataset", **item["metadata"]}
+    return {"kind": "user-provided CSV", "source": None}

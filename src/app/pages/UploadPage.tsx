@@ -1,655 +1,406 @@
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router';
-import { useDropzone } from 'react-dropzone';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate } from 'react-router';
+import { UploadCloud } from 'lucide-react';
+import { auditPath, blankConfig, useAnalysis } from '../../context/AnalysisContext';
+import { api, errorText, ParityError } from '../../services/api';
+import type { AuditConfig, Dataset, Job, Limits, Mode } from '../../types/analysis';
+import { ColumnField, Field, PopulationFields, ValueField } from '../components/AuditFields';
 import { Navbar } from '../components/Navbar';
-import { PrimaryButton } from '../components/ui/Button';
-import {
-  Upload, CloudUpload, Shield, CheckCircle,
-  AlertCircle, ChevronRight, Loader2, X
-} from 'lucide-react';
-import { analyzeDataset, fetchDemoDatasetCatalog, loadDemoDatasetFile, previewCSV } from '../../services/api';
-import { useAnalysis } from '../../context/AnalysisContext';
-import type { DemoDatasetCatalogItem } from '../../types/analysis';
+import { modes } from './OnboardPage';
 
-type ColumnRole = 'target' | 'protected' | 'ignore' | '';
+const domains = [['general', 'General'], ['hiring', 'Hiring'], ['lending', 'Lending'], ['healthcare', 'Healthcare'],
+  ['education', 'Education'], ['criminal_justice', 'Criminal justice']];
+const stages: Record<string, string> = { queued: 'Waiting in the local audit queue', validating: 'Validating the CSV',
+  fitting: 'Fitting the baseline', evaluating: 'Calculating metrics', explaining: 'Preparing the explanation',
+  saving: 'Saving the audit', 'cancel-requested': 'Cancelling at the next safe stage' };
 
-interface ColumnConfig {
-  name: string;
-  role: ColumnRole;
-  sample: string[];
-}
-
-const PRESET_DEMO_BY_DOMAIN: Record<string, string> = {
-  general: 'adult-income.csv',
-  hiring: 'adult-income.csv',
-  lending: 'german-credit.csv',
-  healthcare: 'heart-disease.csv',
-  criminal_justice: 'compas-scores-two-years.csv',
-  education: 'student-performance.csv',
-};
-
-function splitColumns(value?: string | string[]) {
-  if (Array.isArray(value)) return value;
-  if (!value) return [];
-  return value.split(',').map((item) => item.trim()).filter(Boolean);
-}
-
-function findDemoPreset(
-  catalog: DemoDatasetCatalogItem[],
-  fileName: string
-): DemoDatasetCatalogItem | null {
-  return catalog.find((demo) => demo.file === fileName) ?? null;
-}
-
-function buildColumns(previewColumns: string[], previewRows: Record<string, unknown>[], preset?: DemoDatasetCatalogItem | null): ColumnConfig[] {
-  const target = preset?.suggested_target ?? '';
-  const sensitive = new Set(splitColumns(preset?.suggested_sensitive));
-
-  return previewColumns.map((name) => ({
-    name,
-    role: name === target ? 'target' : sensitive.has(name) ? 'protected' : '',
-    sample: previewRows.map((row) => String(row[name] ?? '')).slice(0, 3),
-  }));
+function demoConfig(item: Dataset): AuditConfig {
+  return { ...blankConfig(item.suggested_mode, item.domain), outcome_column: item.suggested_target_column,
+    sensitive_columns: item.suggested_sensitive_columns, positive_label: item.suggested_positive_label,
+    event_name: item.suggested_event_name, event_direction: item.suggested_event_direction,
+    score_column: item.suggested_score_column, score_threshold: item.suggested_score_threshold,
+    group_bands: item.suggested_group_bands };
 }
 
 export function UploadPage() {
+  const { draft, setDraft, selectAudit, jobId, setJobId } = useAnalysis();
+  const { config, file, preview } = draft;
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const {
-    file,
-    demoDatasetFile,
-    analysisResult,
-    domain,
-    targetColumn,
-    sensitiveColumns,
-    setFile,
-    setDemoDatasetFile,
-    setTargetColumn,
-    setSensitiveColumns,
-    setDomain,
-    setAnalysisResult,
-    setAvailableColumns,
-  } = useAnalysis();
-
-  // Local state
-  const [localFile, setLocalFile] = useState<File | null>(null);
-  const [fileName, setFileName] = useState('');
-  const [fileInfo, setFileInfo] = useState<{ rows: number; cols: number } | null>(null);
-  const [columns, setColumns] = useState<ColumnConfig[]>([]);
-  const [previewRows, setPreviewRows] = useState<Record<string, unknown>[]>([]);
-  const [demoDatasets, setDemoDatasets] = useState<DemoDatasetCatalogItem[]>([]);
-  const onboardingMode = searchParams.get('mode');
-  const onboardingPreset = {
-    model: {
-      title: 'Audit a model',
-      domain: 'hiring',
-      eyebrow: 'Onboarding preset',
-      helper: 'We preselected Hiring so the flow starts with a concrete consequential-decisions lens. You can change the domain anytime before analysis.',
-    },
-    dataset: {
-      title: 'Check a dataset',
-      domain: 'general',
-      eyebrow: 'Onboarding preset',
-      helper: 'We preselected General so you can label the target and sensitive columns first, then switch to a domain-specific audit if needed.',
-    },
-    output: {
-      title: 'Understand an output',
-      domain: 'general',
-      eyebrow: 'Onboarding preset',
-      helper: 'We preselected General so you can inspect the decision first and then tune the audit for the source domain if you know it.',
-    },
-    groups: {
-      title: 'Compare groups',
-      domain: 'general',
-      eyebrow: 'Onboarding preset',
-      helper: 'We preselected General so the upload flow stays focused on group comparison and protected-attribute labeling.',
-    },
-    report: {
-      title: 'Generate a report',
-      domain: 'general',
-      eyebrow: 'Onboarding preset',
-      helper: 'We preselected General so you can gather audit evidence quickly before exporting the compliance report.',
-    },
-  } as const;
-  const activePreset = onboardingMode && onboardingMode in onboardingPreset
-    ? onboardingPreset[onboardingMode as keyof typeof onboardingPreset]
-    : null;
-  const [selectedDomain, setSelectedDomain] = useState(activePreset?.domain ?? 'general');
-  const [isPreviewing, setIsPreviewing] = useState(false);
-  const [isAnalysing, setIsAnalysing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const hasAutoLoadedDemo = useRef(false);
-  const hasHydratedRecoveredFile = useRef(false);
-  const demoCatalog = useMemo(() => {
-    const entries = demoDatasets.length > 0 ? demoDatasets : [];
-    return entries.length > 0 ? entries : [];
-  }, [demoDatasets]);
-
-  const domains = [
-    { value: 'general', label: 'General' },
-    { value: 'hiring', label: 'Hiring' },
-    { value: 'lending', label: 'Lending / Credit' },
-    { value: 'healthcare', label: 'Healthcare' },
-    { value: 'criminal_justice', label: 'Criminal Justice' },
-    { value: 'education', label: 'Education' },
-  ];
+  const [limits, setLimits] = useState<Limits | null>(null);
+  const [datasets, setDatasets] = useState<Dataset[] | null>(null);
+  const [catalogError, setCatalogError] = useState('');
+  const [catalogRevision, reloadCatalog] = useState(0);
+  const [previewing, setPreviewing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [job, setJob] = useState<Job | null>(null);
+  const [pollRevision, retryStatus] = useState(0);
+  const [review, setReview] = useState(false);
+  const [scoreText, setScoreText] = useState(config.score_threshold?.toString() ?? '');
+  const [usesScore, setUsesScore] = useState(config.score_column !== null);
+  const [bands, setBands] = useState<Record<string, string>>(
+    Object.fromEntries(Object.entries(config.group_bands).map(([name, values]) => [name, values.join(', ')])),
+  );
+  const previewRequest = useRef<AbortController | null>(null);
+  const submitKey = useRef<string | null>(null);
+  const mounted = useRef(true);
+  const errorBox = useRef<HTMLParagraphElement>(null);
+  const busy = submitting || Boolean(jobId);
 
   useEffect(() => {
-    if (!activePreset && domain && domain !== selectedDomain) {
-      setSelectedDomain(domain);
-    }
-  }, [activePreset, domain, selectedDomain]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void fetchDemoDatasetCatalog().then((items) => {
-      if (!cancelled) setDemoDatasets(items);
-    }).catch(() => {
-      if (!cancelled) setDemoDatasets([]);
-    });
-    return () => {
-      cancelled = true;
-    };
+    mounted.current = true;
+    if (location.hash === '#demo-datasets') requestAnimationFrame(() => document.getElementById('demo-datasets')?.scrollIntoView());
+    return () => { mounted.current = false; previewRequest.current?.abort(); };
   }, []);
 
-  async function loadPreviewFromFile(fileToPreview: File, preset?: DemoDatasetCatalogItem | null) {
-    setError(null);
-    setLocalFile(fileToPreview);
-    setFileName(fileToPreview.name);
-    setFile(fileToPreview);
-    setIsPreviewing(true);
-    setColumns([]);
-    setPreviewRows([]);
-
-    try {
-      const preview = await previewCSV(fileToPreview);
-      setFileInfo(preview.shape);
-      setAvailableColumns(preview.columns);
-      setColumns(buildColumns(preview.columns, preview.preview, preset));
-      setPreviewRows(preview.preview);
-      const nextDomain = preset?.domain ?? domain ?? 'general';
-      setSelectedDomain(nextDomain);
-      setDomain(nextDomain);
-      setTargetColumn(preset?.suggested_target ?? '');
-      setSensitiveColumns(splitColumns(preset?.suggested_sensitive));
-      setDemoDatasetFile(preset?.file ?? null);
-    } catch (e) {
-      setError(String(e));
-      setLocalFile(null);
-      setFileName('');
-      setFileInfo(null);
-      setFile(null);
-      setDemoDatasetFile(null);
-    } finally {
-      setIsPreviewing(false);
-    }
-  }
+  useEffect(() => {
+    const controller = new AbortController();
+    setCatalogError('');
+    api.limits(controller.signal).then(setLimits, () => undefined);
+    api.datasets(controller.signal).then(({ datasets: items }) => setDatasets(items), problem => {
+      if (!controller.signal.aborted) setCatalogError(errorText(problem));
+    });
+    return () => controller.abort();
+  }, [catalogRevision]);
 
   useEffect(() => {
-    if (!file || localFile || hasHydratedRecoveredFile.current) return;
-    hasHydratedRecoveredFile.current = true;
-    void loadPreviewFromFile(file, demoDatasetFile ? findDemoPreset(demoCatalog, demoDatasetFile) : null);
-  }, [file, demoCatalog, demoDatasetFile, localFile]);
-
-  useEffect(() => {
-    if (!activePreset || localFile || hasAutoLoadedDemo.current) return;
-    if (demoCatalog.length === 0) return;
-    const fileName = PRESET_DEMO_BY_DOMAIN[activePreset.domain] ?? demoCatalog[0]?.file;
-    const preset = findDemoPreset(demoCatalog, fileName);
-    if (!preset) return;
-    hasAutoLoadedDemo.current = true;
-    void (async () => {
+    if (!jobId) return;
+    const controller = new AbortController();
+    let timer = 0;
+    async function poll(id: string) {
       try {
-        const demoFile = await loadDemoDatasetFile(preset.file);
-        await loadPreviewFromFile(demoFile, preset);
-      } catch {
-        setError(`Could not load ${preset.name}. Make sure the demo file is available.`);
-      }
-    })();
-  }, [activePreset, demoCatalog, localFile]);
-
-  // File drop handler — calls /api/preview
-  const onDrop = useCallback(async (acceptedFiles: File[]) => {
-    const file = acceptedFiles[0];
-    if (!file) return;
-    setDemoDatasetFile(null);
-    await loadPreviewFromFile(file, null);
-  }, [setDemoDatasetFile, loadPreviewFromFile]);
-
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
-    accept: { 'text/csv': ['.csv'] },
-    maxFiles: 1,
-  });
-
-  function setColumnRole(colName: string, role: ColumnRole) {
-    setColumns((prev) =>
-      prev.map((c) => {
-        // Enforce single target
-        if (role === 'target' && c.role === 'target' && c.name !== colName) {
-          return { ...c, role: '' };
+        const value = await api.job(id, controller.signal);
+        if (controller.signal.aborted) return;
+        setJob(value);
+        if (value.state === 'succeeded' && value.analysis_id) {
+          const snapshot = await api.audit(value.analysis_id, controller.signal);
+          if (controller.signal.aborted) return;
+          setJobId(null);
+          selectAudit(snapshot);
+          navigate(auditPath(snapshot));
+        } else if (value.state === 'completed-unsaved' && value.audit) {
+          setJobId(null);
+          selectAudit(value.audit);
+          navigate(auditPath(value.audit, 'report'));
+        } else if (value.state === 'failed' || value.state === 'cancelled') {
+          setJobId(null); setReview(false);
+          setError(value.error ? errorText(new ParityError(value.error)) : 'Audit cancelled. Your draft is still available.');
+          submitKey.current = null;
+        } else {
+          timer = window.setTimeout(() => void poll(id), 650);
         }
-        return c.name === colName ? { ...c, role } : c;
-      })
-    );
+      } catch (problem) {
+        if (controller.signal.aborted) return;
+        if (problem instanceof ParityError && problem.status === 404) { setJobId(null); setReview(false); }
+        setError(errorText(problem));
+      }
+    }
+    void poll(jobId);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+    // The poll only selects an audit after this job completes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId, pollRevision, navigate, setJobId]);
+
+  function update(patch: Partial<AuditConfig>) {
+    submitKey.current = null;
+    setDraft(current => ({ ...current, config: { ...current.config, ...patch } }));
   }
 
-  const targetCol = useMemo(() => columns.find((c) => c.role === 'target')?.name ?? '', [columns]);
-  const protectedCols = useMemo(() => columns.filter((c) => c.role === 'protected').map((c) => c.name), [columns]);
-  const protectedColsKey = protectedCols.join('|');
-  const canRunAnalysis = !!localFile && !!targetCol && protectedCols.length > 0;
-
-  useEffect(() => {
-    if (targetColumn !== targetCol) {
-      setTargetColumn(targetCol);
+  function showError(problem: unknown) {
+    setError(errorText(problem));
+    if (problem instanceof ParityError && problem.detail.field) {
+      setReview(false);
+      requestAnimationFrame(() => {
+        const field = document.getElementById(problem.detail.field!);
+        const region = field?.closest('details');
+        if (region) region.open = true;
+        field?.scrollIntoView({ block: 'nearest' });
+        if (field?.matches('input, select')) {
+          field.setAttribute('aria-invalid', 'true');
+          field.setAttribute('aria-errormessage', 'upload-error');
+          field.focus();
+        } else {
+          errorBox.current?.focus();
+        }
+      });
     }
-    if (sensitiveColumns.join('|') !== protectedColsKey) {
-      setSensitiveColumns(protectedCols);
-    }
-  }, [protectedCols, protectedColsKey, sensitiveColumns, setSensitiveColumns, setTargetColumn, targetCol, targetColumn]);
+  }
 
-  useEffect(() => {
-    if (selectedDomain && domain !== selectedDomain) {
-      setDomain(selectedDomain);
-    }
-  }, [domain, selectedDomain, setDomain]);
-
-  async function handleRunAnalysis() {
-    if (!canRunAnalysis) return;
-    setError(null);
-    setIsAnalysing(true);
+  async function select(source: File | Dataset) {
+    previewRequest.current?.abort();
+    const controller = new AbortController();
+    previewRequest.current = controller;
+    const initial = source instanceof File ? blankConfig(config.mode, config.domain) : demoConfig(source);
+    setUsesScore(Boolean(initial.score_column));
+    setScoreText(initial.score_threshold?.toString() ?? '');
+    setBands(Object.fromEntries(Object.entries(initial.group_bands).map(([name, values]) => [name, values.join(', ')])));
+    setDraft({ file: source instanceof File ? source : null, preview: null, config: initial });
+    setError(''); setReview(false); setPreviewing(true); submitKey.current = null;
     try {
-      // Store selections in context
-      setFile(localFile);
-      setDemoDatasetFile(demoDatasetFile);
-      setTargetColumn(targetCol);
-      setSensitiveColumns(protectedCols);
-      setDomain(selectedDomain);
-
-      const result = await analyzeDataset(localFile!, targetCol, protectedCols, selectedDomain);
-      setAnalysisResult(result);
-      navigate('/app/analysis');
-    } catch (e) {
-      setError(String(e));
+      const selected = source instanceof File ? source : await api.demo(source, controller.signal);
+      if (limits && selected.size > limits.upload_bytes) throw new Error('The selected CSV exceeds the upload limit.');
+      const data = await api.preview(selected, controller.signal);
+      if (!controller.signal.aborted) setDraft({ file: selected, preview: data, config: initial });
+    } catch (problem) {
+      if (!controller.signal.aborted) showError(problem);
     } finally {
-      setIsAnalysing(false);
+      if (!controller.signal.aborted) setPreviewing(false);
     }
   }
 
-  function handleClear() {
-    setLocalFile(null);
-    setFileName('');
-    setFileInfo(null);
-    setColumns([]);
-    setPreviewRows([]);
-    setFile(null);
-    setDemoDatasetFile(null);
-    setTargetColumn('');
-    setSensitiveColumns([]);
-    setAvailableColumns([]);
-    setAnalysisResult(null);
-    setDomain(activePreset?.domain ?? 'general');
-    setError(null);
+  function clear() {
+    previewRequest.current?.abort();
+    setPreviewing(false); setReview(false); setError(''); setUsesScore(false); setScoreText(''); setBands({});
+    submitKey.current = null;
+    setDraft({ file: null, preview: null, config: blankConfig(config.mode, config.domain) });
   }
 
-  const stepState = (i: number) => {
-    if (i === 0) return localFile ? 'done' : 'active';
-    if (i === 1) return localFile ? 'active' : 'idle';
-    return isAnalysing ? 'active' : 'idle';
-  };
+  const columns = preview?.columns ?? [];
+  const features = config.feature_columns ?? [];
+  const selectedRoles = [config.outcome_column, config.prediction_column, config.score_column];
+  const reserved = [...selectedRoles, config.split_column, config.cluster_column];
+  const available = columns.filter(name => !config.sensitive_columns.includes(name) && name !== config.split_column && name !== config.cluster_column);
+  const background = Boolean(preview && (preview.shape.rows === null || preview.shape.rows >= 1000 || preview.shape.cols > 35));
+  const identifier = (name: string) => preview?.profiles[name].alerts.includes('likely_identifier_or_free_text') ?? false;
 
-  return (
-    <div className="min-h-screen" style={{ background: '#F9FAFB' }}>
-      <Navbar variant="app" />
+  function setRole(field: 'outcome_column' | 'score_column' | 'prediction_column', name: string | null) {
+    update({ [field]: name, ...(field === 'outcome_column' ? { positive_label: null } :
+      field === 'prediction_column' ? { decision_positive_label: null } : {}),
+      feature_columns: config.mode === 'baseline' ? features.filter(value => value !== name) : null });
+  }
 
-      <div className="max-w-7xl mx-auto px-6 pt-24 pb-16">
-        {/* Step indicator */}
-        <div className="flex items-center gap-0 mb-10 max-w-lg">
-          {['Choose Goal', 'Upload & Configure', 'Analyse'].map((step, i) => (
-            <div key={step} className="flex items-center flex-1">
-              <div className="flex items-center gap-2">
-                <div
-                  className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold"
-                  style={{
-                    backgroundColor:
-                      stepState(i) === 'done' ? '#10B981' :
-                      stepState(i) === 'active' ? '#2563EB' : '#E5E7EB',
-                    color: stepState(i) !== 'idle' ? 'white' : '#9CA3AF',
-                    fontFamily: 'Inter, sans-serif',
-                  }}
-                >
-                  {stepState(i) === 'done' ? '✓' : i + 1}
-                </div>
-                <span
-                  className="text-xs hidden sm:block"
-                  style={{
-                    fontFamily: 'Inter, sans-serif',
-                    color:
-                      stepState(i) === 'done' ? '#10B981' :
-                      stepState(i) === 'active' ? '#2563EB' : '#9CA3AF',
-                    fontWeight: stepState(i) === 'active' ? 600 : 400,
-                  }}
-                >
-                  {step}
-                </span>
-              </div>
-              {i < 2 && (
-                <div
-                  className="flex-1 h-px mx-3"
-                  style={{ backgroundColor: stepState(i) === 'done' ? '#10B981' : '#E5E7EB' }}
-                />
-              )}
-            </div>
-          ))}
-        </div>
+  function toggleSensitive(name: string) {
+    const selected = config.sensitive_columns.includes(name);
+    const references = { ...config.reference_groups };
+    delete references[name];
+    update({ sensitive_columns: selected ? config.sensitive_columns.filter(value => value !== name) : [...config.sensitive_columns, name],
+      feature_columns: config.mode === 'baseline' ? features.filter(value => value !== name) : null,
+      intersection: config.intersection?.includes(name) ? null : config.intersection, reference_groups: references,
+      numeric_group_columns: config.numeric_group_columns.filter(value => value !== name) });
+  }
 
-        {activePreset && (
-          <div className="mb-8 rounded-2xl border border-[#BFDBFE] bg-[#EFF6FF] px-5 py-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div className="flex items-start gap-3">
-              <div className="mt-0.5 flex h-10 w-10 items-center justify-center rounded-xl bg-white text-[#2563EB] border border-[#BFDBFE]">
-                <Shield size={18} />
-              </div>
-              <div>
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[#2563EB]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                  {activePreset.eyebrow}
-                </div>
-                <div className="mt-0.5 text-sm font-semibold text-[#111827]" style={{ fontFamily: 'DM Sans, sans-serif' }}>
-                  {activePreset.title}
-                </div>
-                <p className="mt-1 text-sm text-[#1D4ED8]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                  {activePreset.helper}
-                </p>
-              </div>
-            </div>
-            <div className="text-xs font-medium text-[#1D4ED8] sm:text-right" style={{ fontFamily: 'Inter, sans-serif' }}>
-              Domain preset: <span className="font-semibold">{domains.find((d) => d.value === activePreset.domain)?.label ?? activePreset.domain}</span>
-            </div>
-          </div>
-        )}
+  function checkedConfig(): AuditConfig {
+    function fail(field: string, message: string): never { throw new ParityError({ code: 'invalid_draft', field, message }); }
+    if (!config.event_name.trim()) fail('event_name', 'Enter what the positive event means.');
+    if (config.mode !== 'decisions' && !config.outcome_column) fail('outcome_column', 'Choose an outcome column.');
+    if (config.outcome_column && !config.positive_label) fail('positive_label', 'Choose the positive outcome value.');
+    if (config.mode === 'decisions') {
+      if (usesScore) {
+        if (!config.score_column) fail('score_column', 'Choose a score column.');
+        if (!scoreText.trim() || !Number.isFinite(Number(scoreText))) fail('score_threshold', 'Enter a finite score cutoff.');
+      } else {
+        if (!config.prediction_column) fail('prediction_column', 'Choose a decision column.');
+        if (!config.decision_positive_label) fail('decision_positive_label', 'Choose the positive decision value.');
+      }
+    }
+    if (!config.sensitive_columns.length) fail('sensitive_columns', 'Choose at least one sensitive attribute.');
+    if (config.mode === 'baseline' && !features.length) fail('feature_columns', 'Approve at least one feature.');
+    const unreviewed = features.filter(name => identifier(name) && !config.reviewed_features.includes(name));
+    if (unreviewed.length) fail('feature_columns', `Approve or ignore flagged features: ${unreviewed.join(', ')}.`);
+    if (config.split_strategy !== 'stratified' && !config.split_column) fail('split_column', 'Choose a split column.');
+    if (!config.screening.source.trim()) fail('screening-source', 'Enter a source for the screening settings.');
+    const boundaries: Record<string, number[]> = {};
+    for (const name of config.sensitive_columns) {
+      if (!bands[name]?.trim()) continue;
+      const raw = bands[name].split(',').map(value => value.trim());
+      const values = raw.map(Number);
+      if (values.some((value, index) => !raw[index] || !Number.isFinite(value) || (index > 0 && value <= values[index - 1])))
+        fail('population-settings', `Enter increasing numeric band boundaries for ${name}.`);
+      boundaries[name] = values;
+    }
+    return { ...config, group_bands: boundaries, score_threshold: usesScore ? Number(scoreText) : null };
+  }
 
-        {analysisResult && (
-          <div className="mb-8 rounded-2xl border border-[#D1D5DB] bg-white px-5 py-4 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-            <div>
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#6B7280]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                Recovered analysis
-              </div>
-              <div className="mt-1 text-sm font-semibold text-[#111827]" style={{ fontFamily: 'DM Sans, sans-serif' }}>
-                {analysisResult.filename}
-              </div>
-              <p className="mt-1 text-sm text-[#6B7280]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                Your last summary and selections were restored from this session. Re-upload or pick a demo dataset to continue from a fresh file.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Link
-                to="/app/analysis"
-                className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] px-3 py-2 text-xs font-medium text-[#374151] hover:border-[#3B82F6] hover:text-[#3B82F6] transition-colors"
-                style={{ fontFamily: 'Inter, sans-serif' }}
-              >
-                Open dashboard
-              </Link>
-              <Link
-                to="/app/analysis/report"
-                className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] px-3 py-2 text-xs font-medium text-[#374151] hover:border-[#D97706] hover:text-[#D97706] transition-colors"
-                style={{ fontFamily: 'Inter, sans-serif' }}
-              >
-                Review report
-              </Link>
-            </div>
-          </div>
-        )}
+  function prepare(event: FormEvent) {
+    event.preventDefault();
+    setError('');
+    try {
+      const checked = checkedConfig();
+      setDraft(current => ({ ...current, config: checked }));
+      setReview(true);
+      requestAnimationFrame(() => document.getElementById('review-title')?.focus());
+    } catch (problem) { showError(problem); }
+  }
 
-        {/* Error banner */}
-        {error && (
-          <div className="mb-6 bg-red-50 border border-red-200 rounded-xl p-4 flex items-start gap-3">
-            <AlertCircle size={16} className="text-red-500 mt-0.5 flex-shrink-0" />
-            <p className="text-sm text-red-700 flex-1" style={{ fontFamily: 'Inter, sans-serif' }}>{error}</p>
-            <button onClick={() => setError(null)}><X size={14} className="text-red-400" /></button>
-          </div>
-        )}
+  async function run() {
+    if (!file || busy) return;
+    setSubmitting(true); setError('');
+    try {
+      const checked = checkedConfig();
+      if (background) {
+        submitKey.current ??= crypto.randomUUID();
+        const value = await api.enqueue(file, checked, submitKey.current);
+        setJob(value); setJobId(value.job_id);
+      } else {
+        const snapshot = await api.analyze(file, checked);
+        selectAudit(snapshot);
+        if (mounted.current) navigate(auditPath(snapshot));
+      }
+    } catch (problem) { showError(problem); }
+    finally { setSubmitting(false); }
+  }
 
-        <div className="grid lg:grid-cols-2 gap-8">
-          {/* Left: Upload */}
-          <div>
-            <h2 className="mb-6" style={{ fontFamily: 'DM Sans, sans-serif', fontWeight: 700, fontSize: '1.5rem', color: '#111827' }}>
-              Upload Your Dataset
-            </h2>
+  async function cancel() {
+    if (!jobId) return;
+    try { setJob(await api.cancel(jobId)); retryStatus(value => value + 1); }
+    catch (problem) { showError(problem); }
+  }
 
-            {!localFile ? (
-              <>
-                <div
-                  {...getRootProps()}
-                  className="rounded-xl border-2 border-dashed p-12 flex flex-col items-center justify-center cursor-pointer transition-all duration-200"
-                  style={{
-                    borderColor: isDragActive ? '#2563EB' : isPreviewing ? '#93C5FD' : '#93C5FD',
-                    backgroundColor: isDragActive ? '#EFF6FF' : 'white',
-                  }}
-                >
-                  <input {...getInputProps()} />
-                  {isPreviewing ? (
-                    <Loader2 size={40} className="text-blue-400 animate-spin mb-4" />
-                  ) : (
-                    <CloudUpload size={48} style={{ color: isDragActive ? '#2563EB' : '#93C5FD' }} className="mb-4" />
-                  )}
-                  <p className="text-center mb-2" style={{ fontFamily: 'DM Sans, sans-serif', fontWeight: 600, fontSize: '1.125rem', color: '#111827' }}>
-                    {isPreviewing ? 'Reading your file…' : isDragActive ? 'Drop your file here' : 'Drop your CSV here'}
-                  </p>
-                  {!isPreviewing && (
-                    <>
-                      <p className="text-sm text-center mb-4" style={{ color: '#6B7280', fontFamily: 'Inter, sans-serif' }}>
-                        or{' '}<span style={{ color: '#2563EB', cursor: 'pointer' }}>browse files</span>
-                      </p>
-                      <p className="text-xs" style={{ color: '#9CA3AF', fontFamily: 'Inter, sans-serif' }}>
-                        Supports CSV · Max 500 MB
-                      </p>
-                    </>
-                  )}
-                </div>
-
-                {/* Demo datasets */}
-                <div className="mt-6 border border-[#E5E7EB] rounded-xl p-4 bg-white shadow-sm ring-4 ring-blue-500/20">
-                  <label className="block text-sm font-semibold text-[#374151] mb-2" style={{ fontFamily: 'Inter, sans-serif' }}>
-                    Or try a demo dataset:
-                  </label>
-                  <div className="flex flex-col gap-2">
-                    {demoCatalog.map((demo) => (
-                      <button
-                        key={demo.file}
-                        onClick={async () => {
-                          try {
-                            const demoFile = await loadDemoDatasetFile(demo.file);
-                            await loadPreviewFromFile(demoFile, demo);
-                          } catch {
-                            setError(`Could not load ${demo.name}. Make sure it exists in public/datasets/.`);
-                          }
-                        }}
-                        className="w-full py-3 px-4 rounded-lg border border-[#E5E7EB] text-sm text-left transition-colors hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 flex items-start justify-between gap-3"
-                        style={{ fontFamily: 'Inter, sans-serif', color: '#4B5563' }}
-                      >
-                        <span className="min-w-0">
-                          <span className="block font-medium text-[#111827]">{demo.name}</span>
-                          <span className="mt-1 block text-xs text-[#6B7280]">{demo.description}</span>
-                        </span>
-                        <span className="flex flex-col items-end gap-1 text-[11px] text-[#6B7280] flex-shrink-0">
-                          <ChevronRight size={16} className="text-gray-400" />
-                          <span className="rounded-full bg-[#F3F4F6] px-2 py-0.5 text-[#374151]">{domains.find((d) => d.value === demo.domain)?.label ?? demo.domain}</span>
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] p-6 flex items-center gap-4">
-                <CheckCircle size={28} style={{ color: '#10B981' }} />
-                <div className="flex-1">
-                  <div style={{ fontFamily: 'DM Sans, sans-serif', fontWeight: 600, color: '#111827' }}>{fileName}</div>
-                  {fileInfo && (
-                    <div className="text-sm mt-0.5" style={{ color: '#6B7280', fontFamily: 'Inter, sans-serif' }}>
-                      {fileInfo.rows.toLocaleString()} rows · {fileInfo.cols} columns
-                    </div>
-                  )}
-                </div>
-                <button onClick={handleClear} className="text-xs text-[#6B7280] hover:text-[#374151] transition-colors" style={{ fontFamily: 'Inter, sans-serif' }}>
-                  Change
-                </button>
-              </div>
-            )}
-
-            {/* Data preview table */}
-            {previewRows.length > 0 && (
-              <div className="mt-6">
-                <h3 className="text-sm font-semibold text-[#374151] mb-3" style={{ fontFamily: 'Inter, sans-serif' }}>
-                  Data Preview (first {previewRows.length} rows)
-                </h3>
-                <div className="overflow-x-auto rounded-lg border border-[#E5E7EB]">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr style={{ backgroundColor: '#F9FAFB' }}>
-                        {columns.map((col) => (
-                          <th key={col.name} className="px-3 py-2 text-left font-medium text-[#6B7280] border-b border-[#E5E7EB]" style={{ fontFamily: 'Inter, sans-serif', whiteSpace: 'nowrap' }}>
-                            {col.name}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {previewRows.map((row, i) => (
-                        <tr key={i} className="border-b border-[#F3F4F6] hover:bg-[#FAFAFA]">
-                          {columns.map((col) => (
-                            <td key={col.name} className="px-3 py-2 text-[#374151]" style={{ fontFamily: 'JetBrains Mono, monospace', whiteSpace: 'nowrap' }}>
-                              {String(row[col.name] ?? '')}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Right: Configure */}
-          <div>
-            <h2 className="mb-6" style={{ fontFamily: 'DM Sans, sans-serif', fontWeight: 700, fontSize: '1.5rem', color: '#111827' }}>
-              Configure Analysis
-            </h2>
-
-            {!localFile ? (
-              <div className="rounded-xl border border-[#E5E7EB] bg-white p-8 flex flex-col items-center justify-center text-center h-64">
-                <Upload size={32} className="text-[#D1D5DB] mb-3" />
-                <p className="text-sm text-[#9CA3AF]" style={{ fontFamily: 'Inter, sans-serif' }}>Upload a CSV to configure column roles</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 text-sm" style={{ fontFamily: 'Inter, sans-serif', color: '#1D4ED8' }}>
-                  <strong>Step 2 of 3:</strong> Label each column so Parity knows how to use it.
-                </div>
-
-                {/* Domain selector */}
-                <div className="bg-white rounded-xl border border-[#E5E7EB] p-4">
-                  <label className="text-xs font-semibold text-[#6B7280] uppercase tracking-wide block mb-2" style={{ fontFamily: 'Inter, sans-serif' }}>
-                    Analysis Domain
-                  </label>
-                  <select
-                    value={selectedDomain}
-                    onChange={(e) => setSelectedDomain(e.target.value)}
-                    className="w-full text-sm rounded-lg px-3 py-2 border border-[#E5E7EB] bg-white"
-                    style={{ fontFamily: 'Inter, sans-serif', color: '#374151', outline: 'none' }}
-                  >
-                    {domains.map((d) => (
-                      <option key={d.value} value={d.value}>{d.label}</option>
-                    ))}
-                  </select>
-                  {activePreset && (
-                    <p className="mt-2 text-xs text-[#6B7280]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                      Preselected from onboarding: <strong>{activePreset.title}</strong>
-                    </p>
-                  )}
-                </div>
-
-                {/* Column labelling */}
-                <div className="bg-white rounded-xl border border-[#E5E7EB] overflow-hidden">
-                  <div className="px-4 py-3 border-b border-[#F3F4F6] bg-[#F9FAFB]">
-                    <span className="text-xs font-semibold text-[#6B7280] uppercase tracking-wide" style={{ fontFamily: 'Inter, sans-serif' }}>Label Features</span>
-                  </div>
-                  <div className="divide-y divide-[#F3F4F6] max-h-80 overflow-y-auto">
-                    {columns.map((col) => (
-                      <div key={col.name} className="px-4 py-3 flex items-center gap-3">
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm font-medium text-[#111827] truncate" style={{ fontFamily: 'JetBrains Mono, monospace' }}>
-                              {col.name}
-                            </span>
-                            {col.role === 'protected' && <Shield size={12} style={{ color: '#2563EB' }} />}
-                          </div>
-                          <span className="text-xs text-[#9CA3AF]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                            e.g. {col.sample.join(', ')}
-                          </span>
-                        </div>
-                        <select
-                          value={col.role}
-                          onChange={(e) => setColumnRole(col.name, e.target.value as ColumnRole)}
-                          className="text-xs rounded-lg px-3 py-1.5 border border-[#E5E7EB] bg-white flex-shrink-0"
-                          style={{
-                            fontFamily: 'Inter, sans-serif',
-                            color: col.role === 'protected' ? '#2563EB' : col.role === 'target' ? '#D97706' : '#374151',
-                            borderColor: col.role === 'protected' ? '#93C5FD' : col.role === 'target' ? '#FDE68A' : '#E5E7EB',
-                            outline: 'none',
-                          }}
-                        >
-                          <option value="">— Skip —</option>
-                          <option value="target">Target Variable</option>
-                          <option value="protected">Sensitive Variable</option>
-                          <option value="ignore">Ignore</option>
-                        </select>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Validation hints */}
-                {!targetCol && (
-                  <div className="flex items-center gap-2 text-xs text-[#D97706]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                    <AlertCircle size={14} />
-                    Label one column as <strong>Target Variable</strong>
-                  </div>
-                )}
-                {targetCol && protectedCols.length === 0 && (
-                  <div className="flex items-center gap-2 text-xs text-[#D97706]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                    <AlertCircle size={14} />
-                    Label at least one column as <strong>Sensitive Variable</strong>
-                  </div>
-                )}
-
-                {/* Run button */}
-                <PrimaryButton
-                  className="w-full justify-center"
-                  disabled={!canRunAnalysis || isAnalysing}
-                  loading={isAnalysing}
-                  onClick={handleRunAnalysis}
-                >
-                  {isAnalysing ? (
-                    <>
-                      <Loader2 size={16} className="animate-spin" />
-                      Analysing… (this may take 15–30s)
-                    </>
-                  ) : (
-                    <>Run Analysis <ChevronRight size={18} /></>
-                  )}
-                </PrimaryButton>
-
-                {canRunAnalysis && !isAnalysing && (
-                  <p className="text-xs text-center text-[#9CA3AF]" style={{ fontFamily: 'Inter, sans-serif' }}>
-                    Target: <strong>{targetCol}</strong> · Sensitive: <strong>{protectedCols.join(', ')}</strong>
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
+  return <>
+    <Navbar variant="app" />
+    <main className="audit-shell" id="main-content">
+      <header className="audit-header"><h1>Set up an audit</h1>
+        <p>Upload a CSV, assign its roles, then review the configuration.</p></header>
+      <div className="audit-status" aria-live="polite">
+        {previewing && 'Reading CSV preview…'}
+        {preview && !previewing && `Preview ready. ${columns.length} columns, ${preview.shape.rows ?? 'more than ' + preview.profiled_rows} rows.`}
+        {busy && <p>{jobId ? stages[job?.stage ?? 'queued'] ?? 'Checking the saved job…' : 'Running the audit…'}</p>}
       </div>
-    </div>
-  );
+      {error && <p id="upload-error" className="audit-alert" ref={errorBox} role="alert" tabIndex={-1}>{error}</p>}
+      {jobId && <div className="audit-actions">
+        <button className="audit-button secondary" onClick={() => void cancel()} disabled={job?.state === 'cancel-requested'}>Cancel audit</button>
+        {error && <button className="audit-button secondary" onClick={() => { setError(''); retryStatus(value => value + 1); }}>Retry status</button>}
+        <Link className="audit-link" to="/app/history">Recent audits</Link>
+      </div>}
+
+      {!review && <section className="audit-panel">
+        <h2>CSV source</h2>
+        <div className="audit-drop" onDragOver={e => e.preventDefault()}
+          onDrop={e => { e.preventDefault(); const dropped = e.dataTransfer.files[0]; if (!busy && dropped) void select(dropped); }}>
+          <UploadCloud size={28} aria-hidden="true" />
+          <div className="audit-field"><label htmlFor="file">Choose a CSV file</label>
+            <input id="file" type="file" accept=".csv,text/csv" aria-describedby="csv-limit" disabled={busy}
+              onChange={e => { const upload = e.target.files?.[0]; if (upload) void select(upload); e.currentTarget.value = ''; }} />
+            <small id="csv-limit">{limits ? `UTF-8 CSV up to ${(limits.upload_bytes / 1048576).toLocaleString()} MiB. Drag and drop is supported.`
+              : 'UTF-8 CSV. The backend checks the upload size and structure.'}</small></div>
+        </div>
+        {(file || previewing) && <div className="audit-actions">{file && <strong className="audit-break">{file.name}</strong>}
+          <button className="audit-button secondary" disabled={busy} onClick={clear}>Clear file</button></div>}
+      </section>}
+
+      {!review && preview && !previewing && <form onSubmit={prepare}>
+        <fieldset className="audit-stack audit-reset" disabled={busy}>
+          <section className="audit-panel">
+            <h2>Audit method and event</h2>
+            <div className="audit-grid audit-grid--two">
+              <Field name="mode" label="Audit mode"><select id="mode" value={config.mode} onChange={e => {
+                setUsesScore(false); setScoreText(''); setBands({}); update(blankConfig(e.target.value as Mode, config.domain));
+              }}>{modes.map(mode => <option key={mode.id} value={mode.id}>{mode.name}</option>)}</select></Field>
+              <Field name="domain" label="Domain"><select id="domain" value={config.domain} onChange={e => update({ domain: e.target.value })}>
+                {domains.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
+              <Field name="event_name" label="What does the positive event mean?"><input id="event_name" maxLength={200}
+                value={config.event_name} onChange={e => update({ event_name: e.target.value })} placeholder="Referred for manual review" /></Field>
+              <Field name="event_direction" label="Meaning for the person">
+                <select id="event_direction" value={config.event_direction} onChange={e => update({ event_direction: e.target.value as AuditConfig['event_direction'] })}>
+                  <option value="neutral">Context-dependent or neutral</option><option value="favorable">Favorable</option><option value="adverse">Adverse</option>
+                </select>
+              </Field>
+              <ColumnField name="outcome_column" label={config.mode === 'baseline' ? 'Target column' : 'Observed outcome'}
+                columns={available.filter(name => name !== config.prediction_column && name !== config.score_column)}
+                value={config.outcome_column} change={name => setRole('outcome_column', name)} optional={config.mode === 'decisions'} />
+              {config.outcome_column && <ValueField name="positive_label" label={`Positive value in ${config.outcome_column}`}
+                value={config.positive_label} options={preview.profiles[config.outcome_column].values} change={positive_label => update({ positive_label })} />}
+              {config.mode === 'decisions' && <>
+                <Field name="decision-kind" label="Supplied data">
+                  <select id="decision-kind" value={usesScore ? 'score' : 'decision'} onChange={e => {
+                    setUsesScore(e.target.value === 'score'); setScoreText('');
+                    update({ score_column: null, prediction_column: null, score_threshold: null, decision_positive_label: null });
+                  }}><option value="decision">Binary decision</option><option value="score">Numeric score</option></select>
+                </Field>
+                <ColumnField name={usesScore ? 'score_column' : 'prediction_column'} label={usesScore ? 'Score column' : 'Decision column'}
+                  columns={available.filter(name => name !== config.outcome_column)} value={usesScore ? config.score_column : config.prediction_column}
+                  change={name => setRole(usesScore ? 'score_column' : 'prediction_column', name)} />
+                {usesScore ? <>
+                  <Field name="score_threshold" label="Score cutoff"><input id="score_threshold" type="number" step="any" value={scoreText}
+                    onChange={e => { submitKey.current = null; setScoreText(e.target.value); }} /></Field>
+                  <Field name="score_direction" label="Select as positive when the score is">
+                    <select id="score_direction" value={config.score_direction}
+                      onChange={e => update({ score_direction: e.target.value as AuditConfig['score_direction'] })}>
+                      <option value="at_or_above">At or above the cutoff</option><option value="at_or_below">At or below the cutoff</option>
+                    </select></Field>
+                </> : config.prediction_column && <ValueField name="decision_positive_label" label={`Positive value in ${config.prediction_column}`}
+                  value={config.decision_positive_label} options={preview.profiles[config.prediction_column].values}
+                  change={decision_positive_label => update({ decision_positive_label })} />}
+              </>}
+            </div>
+          </section>
+
+          <section className="audit-panel" aria-labelledby="sensitive_columns">
+            <h2 id="sensitive_columns">Sensitive attributes</h2>
+            <div className="audit-checks">{columns.filter(name => !selectedRoles.includes(name)).map(name => <label key={name} className="audit-check">
+              <input type="checkbox" checked={config.sensitive_columns.includes(name)}
+                disabled={!config.sensitive_columns.includes(name) && config.sensitive_columns.length >= 8}
+                onChange={() => toggleSensitive(name)} /> {name}</label>)}</div>
+          </section>
+
+          {config.mode === 'baseline' && <section className="audit-panel" aria-labelledby="feature_columns">
+            <h2 id="feature_columns">Feature roles</h2><p>Only columns assigned as Feature enter the fit and proxy inspection.</p>
+            <div className="audit-role-list">{columns.map(name => {
+              const role = config.outcome_column === name ? 'target' : config.sensitive_columns.includes(name) ? 'sensitive' :
+                features.includes(name) ? 'feature' : 'ignore';
+              return <div className="audit-role" key={name}>
+                <label><span>{name}{preview.profiles[name].alerts.map(alert => <small key={alert}>{alert === 'likely_identifier_or_free_text'
+                  ? 'Likely identifier or unique text' : 'Possible post-outcome field'}</small>)}</span>
+                  <select aria-label={`Role for ${name}`} value={role} disabled={reserved.includes(name) || role === 'sensitive'}
+                    onChange={e => update({ feature_columns: e.target.value === 'feature' ? [...features, name] : features.filter(value => value !== name),
+                      reviewed_features: config.reviewed_features.filter(value => value !== name) })}>
+                    {role === 'target' ? <option value="target">Target</option> : role === 'sensitive' ? <option value="sensitive">Sensitive</option>
+                      : <><option value="ignore">Ignore</option><option value="feature">Feature</option></>}
+                  </select>
+                </label>
+                {role === 'feature' && identifier(name) && <label className="audit-check"><input type="checkbox"
+                  checked={config.reviewed_features.includes(name)} onChange={e => update({ reviewed_features: e.target.checked
+                    ? [...config.reviewed_features, name] : config.reviewed_features.filter(value => value !== name) })} />
+                  I reviewed and approve {name}</label>}
+              </div>;
+            })}</div>
+          </section>}
+
+          <PopulationFields config={config} preview={preview} bandText={bands} update={update}
+            setBand={(name, value) => { submitKey.current = null; setBands(old => ({ ...old, [name]: value })); }} />
+          <section className="audit-panel"><h2>Source retention</h2>
+            <label className="audit-check"><input type="checkbox" checked={config.retain_source} disabled={limits?.source_hours === 0}
+              onChange={e => update({ retain_source: e.target.checked })} /> Keep the source and any fitted model for What-If scenarios
+              {limits ? ` for up to ${limits.source_hours} hours` : ''}.</label>
+            <p>Saved audits keep aggregate results by default.</p></section>
+          <details className="audit-panel"><summary>CSV preview</summary>
+            <div className="audit-scroll" role="region" aria-label="Preview rows" tabIndex={0}>
+              <table><thead><tr>{columns.map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
+                <tbody>{preview.preview.map((row, index) => <tr key={index}>{columns.map(name => <td key={name}>{row[name] ?? '—'}</td>)}</tr>)}</tbody></table>
+            </div></details>
+          <button className="audit-button" type="submit">Review audit</button>
+        </fieldset>
+      </form>}
+
+      {review && preview && file && <section className="audit-panel">
+        <h2 id="review-title" tabIndex={-1}>Review audit</h2>
+        <dl className="audit-facts">
+          <div><dt>Dataset</dt><dd>{file.name}</dd></div>
+          <div><dt>Method</dt><dd>{modes.find(mode => mode.id === config.mode)?.name}</dd></div>
+          <div><dt>Event</dt><dd>{config.event_name} ({config.event_direction})</dd></div>
+          <div><dt>Observed outcome</dt><dd>{config.outcome_column ? `${config.outcome_column} = ${config.positive_label}` : 'Unavailable'}</dd></div>
+          {config.prediction_column && <div><dt>Decision</dt><dd>{config.prediction_column} = {config.decision_positive_label}</dd></div>}
+          {config.score_column && <div><dt>Score cutoff</dt><dd>{config.score_column} {config.score_direction === 'at_or_above' ? '≥' : '≤'} {scoreText}</dd></div>}
+          <div><dt>Sensitive attributes</dt><dd>{config.sensitive_columns.join(', ')}</dd></div>
+          <div><dt>Included model features</dt><dd>{features.join(', ') || 'None'}</dd></div>
+          <div><dt>Unused columns</dt><dd>{columns.filter(name => !reserved.includes(name) && !features.includes(name) && !config.sensitive_columns.includes(name)).join(', ') || 'None'}</dd></div>
+          <div><dt>Input size</dt><dd>{preview.shape.rows ?? `More than ${preview.profiled_rows}`} rows × {columns.length} columns</dd></div>
+          <div><dt>Execution</dt><dd>{background ? 'Background job' : 'Short local audit'}</dd></div>
+        </dl>
+        <div className="audit-actions"><button className="audit-button secondary" disabled={busy} onClick={() => setReview(false)}>Back to configuration</button>
+          <button className="audit-button" disabled={busy} onClick={() => void run()}>{busy ? 'Audit running' : 'Run audit'}</button></div>
+      </section>}
+
+      {!review && <section className="audit-panel" id="demo-datasets"><h2>Demo datasets</h2>
+        {!datasets && !catalogError && <p role="status">Loading local examples…</p>}
+        {catalogError && <p className="audit-alert" role="alert">{catalogError} <button className="audit-link" onClick={() => reloadCatalog(value => value + 1)}>Retry catalog</button></p>}
+        {datasets?.length === 0 && <p>No demo files are available.</p>}
+        <div className="audit-grid audit-grid--three">{datasets?.map(dataset => <article className="audit-demo" key={dataset.dataset_id}>
+          <h3>{dataset.name}</h3><p>{dataset.description}</p><small>{dataset.metadata.row_count?.toLocaleString()} rows. {dataset.metadata.redistribution}</small>
+          <div className="audit-actions"><button className="audit-button secondary" disabled={busy} onClick={() => void select(dataset)}>Use {dataset.name}</button>
+            <a className="audit-link" href={dataset.download_url} download={dataset.filename}>Download CSV</a></div>
+        </article>)}</div>
+      </section>}
+    </main>
+  </>;
 }

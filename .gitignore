@@ -57,3 +57,12 @@ pnpm-debug.log*
 backend/test_*.py
 backend/debug_*.py
 backend/__pycache__/
+
+# Parity local state and verification output
+.parity/
+*.db-wal
+*.db-shm
+.pytest_cache/
+playwright-report/
+test-results/
+package-lock.json

@@ -1,654 +1,427 @@
-import pandas as pd
+"""Prepare audit populations and generate held-out or supplied binary decisions."""
+
+import math
+import platform
+from dataclasses import dataclass
+
 import numpy as np
-from pandas.api.types import is_numeric_dtype
+import pandas as pd
+import sklearn
+from scipy.stats import chi2_contingency
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import LabelEncoder
-from sklearn.model_selection import train_test_split
-import warnings
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 
-warnings.filterwarnings('ignore')
-
-def compute_bias_metrics(df: pd.DataFrame, target_col: str, sensitive_cols: list) -> dict:
-    """
-    Compute model-output fairness metrics with a deterministic baseline model.
-    
-    Returns:
-        dict: Comprehensive bias metrics including:
-            - bias_risk_score: 0-100 score
-            - risk_level: LOW/MEDIUM/HIGH
-            - group_metrics: Per-group fairness statistics
-            - feature_importance: Top biased features
-            - proxy_flags: Indirect discrimination detection
-            - model_accuracy: Overall model performance
-            - demographic_parity_difference: DPD metric
-            - disparate_impact_ratio: DI metric
-    """
-    # Validate inputs
-    if target_col not in df.columns:
-        raise ValueError(f"Target column '{target_col}' not found")
-
-    for col in sensitive_cols:
-        if col not in df.columns:
-            raise ValueError(f"Sensitive column '{col}' not found")
-
-    if len(df) < 10:
-        raise ValueError("Dataset too small (minimum 10 rows)")
-
-    # Prepare data - encode categorical features
-    df_processed = df.copy()
-
-    # Encode target variable
-    if not is_numeric_dtype(df_processed[target_col]):
-        le_target = LabelEncoder()
-        df_processed[target_col] = le_target.fit_transform(df_processed[target_col])
-
-    # Encode sensitive attributes
-    for col in sensitive_cols:
-        if not is_numeric_dtype(df_processed[col]):
-            le = LabelEncoder()
-            df_processed[col] = le.fit_transform(df_processed[col])
-
-    # Ensure binary or numeric values
-    df_processed[target_col] = pd.to_numeric(df_processed[target_col], errors='coerce')
-    for col in sensitive_cols:
-        df_processed[col] = pd.to_numeric(df_processed[col], errors='coerce')
-
-    # Drop NaN values
-    df_processed = df_processed.dropna(subset=[target_col] + sensitive_cols)
-
-    if len(df_processed) == 0:
-        raise ValueError("No valid data after processing")
-
-    # Train simple model for accuracy measurement
-    feature_frame = df_processed.drop(columns=[target_col] + sensitive_cols)
-    if feature_frame.empty:
-        raise ValueError("No usable feature columns remain after removing target and sensitive columns")
-
-    # Encode categorical features so we can compute predictions on the full dataset.
-    X = pd.get_dummies(feature_frame, dummy_na=True)
-    if X.shape[1] == 0:
-        raise ValueError("No usable feature columns remain after encoding")
-
-    y = df_processed[target_col].astype(int)
-
-    # Handle case with single class
-    if len(y.unique()) < 2:
-        raise ValueError("Target variable must have at least 2 classes")
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.3, random_state=42, stratify=y if len(y.unique()) > 1 else None
-    )
-
-    rf_model = RandomForestClassifier(n_estimators=50, random_state=42, max_depth=10)
-    rf_model.fit(X_train, y_train)
-    model_accuracy = rf_model.score(X_test, y_test)
-
-    y_pred_full = pd.Series(rf_model.predict(X), index=df_processed.index)
-
-    # Compute fairness metrics for each sensitive attribute
-    group_metrics = {}
-    disparate_impacts = []
-    dpds = []
-    equalized_odds_values = []
-    predictive_parity_values = []
-
-    for sensitive_attr in sensitive_cols:
-        metrics = _compute_single_attribute_metrics(
-            df_processed, target_col, sensitive_attr, y_pred_full
-        )
-        group_metrics[sensitive_attr] = metrics
-
-        if 'disparate_impact_ratio' in metrics:
-            disparate_impacts.append(metrics['disparate_impact_ratio'])
-        if 'demographic_parity_difference' in metrics:
-            dpds.append(abs(metrics['demographic_parity_difference']))
-        if 'equalized_odds' in metrics:
-            equalized_odds_values.append(metrics['equalized_odds'])
-        if 'predictive_parity' in metrics:
-            predictive_parity_values.append(metrics['predictive_parity'])
-
-    # Detect proxy variables
-    proxy_flags = detect_proxies(df_processed, sensitive_cols, target_col, rf_model)
-
-    # Calculate overall bias risk score (0-100)
-    bias_risk_score = _calculate_risk_score(
-        group_metrics, proxy_flags, disparate_impacts, dpds
-    )
-
-    # Determine risk level
-    if bias_risk_score >= 70:
-        risk_level = "HIGH"
-    elif bias_risk_score >= 40:
-        risk_level = "MEDIUM"
-    else:
-        risk_level = "LOW"
-
-    # Get feature importance
-    feature_importance = dict(zip(
-        X.columns[:10],
-        rf_model.feature_importances_[:10]
-    ))
-
-    equalized_odds = _aggregate_equalized_odds(equalized_odds_values)
-    predictive_parity = _aggregate_predictive_parity(predictive_parity_values)
-
-    disparate_impact_avg = round(np.mean(disparate_impacts), 3) if disparate_impacts else 1.0
-    demographic_parity_avg = round(np.mean(dpds), 3) if dpds else 0.0
-
-    return _normalize_metric_keys({
-        "bias_risk_score": round(bias_risk_score, 1),
-        "risk_level": risk_level,
-        "group_metrics": group_metrics,
-        "feature_importance": {k: round(v, 4) for k, v in feature_importance.items()},
-        "proxy_flags": proxy_flags[:3],  # Top 3 proxy flags
-        "model_accuracy": round(model_accuracy, 3),
-        "dataset_size": len(df),
-        "processed_size": len(df_processed),
-        "disparate_impact_avg": disparate_impact_avg,
-        "demographic_parity_avg": demographic_parity_avg,
-        "sensitive_attributes_analyzed": sensitive_cols,
-        "disparate_impact_ratio": disparate_impact_avg,
-        "demographic_parity_difference": demographic_parity_avg,
-        "equalized_odds": equalized_odds,
-        "predictive_parity": predictive_parity,
-    })
-
-
-def _compute_single_attribute_metrics(
-    df: pd.DataFrame, 
-    target_col: str, 
-    sensitive_attr: str,
-    y_pred_full: pd.Series
-) -> dict:
-    """
-    Compute fairness metrics for a single sensitive attribute.
-    Calculates: Disparate Impact Ratio, Demographic Parity Difference, etc.
-    """
-    # Group statistics
-    groups = [group for group in df[sensitive_attr].dropna().unique().tolist()]
-    metrics = {
-        "groups": {},
-    }
-
-    group_prediction_rates = []
-    group_actual_rates = []
-    group_tpr = []
-    group_fpr = []
-    group_precision = []
-
-    for group in groups:
-        group_mask = df[sensitive_attr] == group
-        group_df = df.loc[group_mask, [target_col]]
-        if group_mask.sum() == 0:
-            continue
-
-        y_true_group = df.loc[group_mask, target_col].astype(int)
-        y_pred_group = y_pred_full.loc[group_mask].astype(int)
-
-        prediction_rate = float(y_pred_group.mean()) if len(y_pred_group) else 0.0
-        actual_rate = float(y_true_group.mean()) if len(y_true_group) else 0.0
-
-        tp = int(((y_pred_group == 1) & (y_true_group == 1)).sum())
-        fp = int(((y_pred_group == 1) & (y_true_group == 0)).sum())
-        tn = int(((y_pred_group == 0) & (y_true_group == 0)).sum())
-        fn = int(((y_pred_group == 0) & (y_true_group == 1)).sum())
-
-        tpr = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-        fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-
-        group_prediction_rates.append(prediction_rate)
-        group_actual_rates.append(actual_rate)
-        group_tpr.append(tpr)
-        group_fpr.append(fpr)
-        group_precision.append(precision)
-
-        metrics["groups"][str(group)] = {
-            "count": int(group_mask.sum()),
-            "prediction_rate": round(prediction_rate, 3),
-            "positive_rate": round(prediction_rate, 3),  # legacy alias for report consumers
-            "actual_positive_rate": round(actual_rate, 3),
-            "true_positive_rate": round(tpr, 3),
-            "false_positive_rate": round(fpr, 3),
-            "predictive_parity": round(precision, 3),
-        }
-
-    if len(group_prediction_rates) >= 2:
-        min_rate = min(group_prediction_rates)
-        max_rate = max(group_prediction_rates)
-        di_ratio = min_rate / max_rate if max_rate > 0 else 1.0
-        dpd = max_rate - min_rate
-        metrics['disparate_impact_ratio'] = round(di_ratio, 3)
-        metrics['demographic_parity_difference'] = round(dpd, 3)
-        metrics['disparate_impact'] = round(di_ratio, 3)
-        metrics['demographic_parity'] = round(dpd, 3)
-        if di_ratio < 0.8:
-            metrics['di_violation'] = True
-    else:
-        metrics['disparate_impact_ratio'] = 1.0
-        metrics['demographic_parity_difference'] = 0.0
-        metrics['disparate_impact'] = 1.0
-        metrics['demographic_parity'] = 0.0
-
-    metrics['equalized_odds'] = {
-        "true_positive_rate_difference": round(max(group_tpr) - min(group_tpr), 3) if len(group_tpr) >= 2 else 0.0,
-        "false_positive_rate_difference": round(max(group_fpr) - min(group_fpr), 3) if len(group_fpr) >= 2 else 0.0,
-    }
-    metrics['predictive_parity'] = {
-        "positive_predictive_value_difference": round(max(group_precision) - min(group_precision), 3) if len(group_precision) >= 2 else 0.0,
-    }
-
-    return metrics
-
-
-def detect_proxies(df: pd.DataFrame, sensitive_cols: list, target_col: str, model=None) -> list:
-    """
-    Detect proxy variables using correlation analysis and optional SHAP feature importance.
-    Proxy variables are features that are highly correlated with sensitive attributes
-    and can lead to indirect discrimination.
-    
-    Uses two detection methods:
-    1. Correlation: Direct correlation between features and sensitive attributes
-    2. SHAP (if model provided): Feature importance that varies significantly by sensitive group
-    """
-    proxy_flags = []
-    
-    try:
-        # Get numeric columns only
-        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-        
-        # Remove target and sensitive columns from features
-        feature_cols = [col for col in numeric_cols 
-                       if col not in [target_col] + sensitive_cols and col != target_col]
-        
-        if len(feature_cols) == 0:
-            return proxy_flags
-        
-        # METHOD 1: Correlation-based proxy detection
-        for sensitive_attr in sensitive_cols:
-            if sensitive_attr not in df.columns:
-                continue
-            
-            correlations = {}
-            for feature in feature_cols:
-                try:
-                    corr = abs(df[feature].corr(df[sensitive_attr]))
-                    if corr > 0:
-                        correlations[feature] = corr
-                except:
-                    continue
-            
-            # Flag high correlations (> 0.5)
-            high_corr_features = sorted(
-                correlations.items(), 
-                key=lambda x: x[1], 
-                reverse=True
-            )
-            
-            for feature, corr in high_corr_features[:3]:  # Top 3
-                if corr > 0.5:
-                    proxy_flags.append({
-                        "feature": feature,
-                        "sensitive_attribute": sensitive_attr,
-                        "correlation": round(corr, 3),
-                        "detection_method": "correlation",
-                        "risk_level": "HIGH" if corr > 0.7 else "MEDIUM"
-                    })
-        
-        # METHOD 2: SHAP-based proxy detection (if model provided)
-        if model is not None:
-            try:
-                import shap
-
-                # Select numeric features for model
-                X = df[feature_cols].fillna(df[feature_cols].mean())
-                
-                # Only explain if dataset isn't too large (SHAP can be slow)
-                if len(X) < 500:
-                    # Create SHAP explainer
-                    explainer = shap.TreeExplainer(model)
-                    shap_values = explainer.shap_values(X)
-                    
-                    # Handle both single output and multiple outputs
-                    if isinstance(shap_values, list):
-                        shap_vals = np.abs(shap_values[1])  # Class 1 for binary
-                    else:
-                        shap_vals = np.abs(shap_values)
-                    
-                    # Average absolute SHAP values per feature
-                    feature_shap_importance = shap_vals.mean(axis=0)
-                    
-                    # For each sensitive attribute, check if feature importance varies
-                    for sensitive_attr in sensitive_cols:
-                        if sensitive_attr not in df.columns:
-                            continue
-                        
-                        # Group by sensitive attribute
-                        groups = df[sensitive_attr].unique()
-                        if len(groups) < 2:
-                            continue
-                        
-                        group_importances = {}
-                        for group in groups:
-                            group_mask = df[sensitive_attr] == group
-                            if group_mask.sum() > 0:
-                                group_shap = shap_vals[group_mask.values]
-                                group_importances[group] = group_shap.mean(axis=0)
-                        
-                        # Find features with high differential importance
-                        if len(group_importances) >= 2:
-                            importances_array = np.array(list(group_importances.values()))
-                            importance_variance = importances_array.std(axis=0)
-                            
-                            for feat_idx, feat_name in enumerate(feature_cols):
-                                if importance_variance[feat_idx] > 0.02:  # Threshold for differential importance
-                                    # Check if this feature's importance differs significantly by group
-                                    importance_diff = (
-                                        importances_array[:, feat_idx].max() - 
-                                        importances_array[:, feat_idx].min()
-                                    )
-                                    
-                                    if importance_diff > 0.01:  # Significant difference
-                                        # Check if not already flagged
-                                        already_flagged = any(
-                                            p['feature'] == feat_name and 
-                                            p['sensitive_attribute'] == sensitive_attr
-                                            for p in proxy_flags
-                                        )
-                                        
-                                        if not already_flagged:
-                                            proxy_flags.append({
-                                                "feature": feat_name,
-                                                "sensitive_attribute": sensitive_attr,
-                                                "shap_differential_importance": round(importance_diff, 4),
-                                                "detection_method": "shap",
-                                                "risk_level": "MEDIUM"
-                                            })
-            
-            except Exception as e:
-                # SHAP analysis failed, continue with correlation-only results
-                pass
-        
-        # Sort by risk and remove duplicates (keep highest risk version)
-        seen = {}
-        for flag in sorted(proxy_flags, key=lambda x: x.get('risk_level') == 'HIGH', reverse=True):
-            key = (flag['feature'], flag['sensitive_attribute'])
-            if key not in seen:
-                seen[key] = flag
-        
-        proxy_flags = list(seen.values())
-        proxy_flags = sorted(proxy_flags, key=lambda x: (
-            x.get('correlation', 0),
-            x.get('shap_differential_importance', 0)
-        ), reverse=True)
-
-        for flag in proxy_flags:
-            flag.setdefault('correlation', 0.0)
-            flag.setdefault('shap_differential_importance', 0.0)
-            flag.setdefault(
-                'warning',
-                f"{flag.get('feature', 'Unknown feature')} correlates with {flag.get('sensitive_attribute', 'a sensitive attribute')}"
-            )
-        
-    except Exception as e:
-        # Return empty list on error
-        pass
-    
-    return proxy_flags
-
-
-def _calculate_risk_score(group_metrics: dict, proxy_flags: list, 
-                         disparate_impacts: list, dpds: list) -> float:
-    """
-    Calculate overall bias risk score (0-100) based on multiple factors.
-    """
-    score = 0
-    
-    # Factor 1: Disparate Impact violations (0-30 points)
-    if disparate_impacts:
-        di_violations = sum(1 for di in disparate_impacts if di < 0.8)
-        score += (di_violations / len(disparate_impacts)) * 30
-    
-    # Factor 2: Demographic Parity Difference (0-30 points)
-    if dpds:
-        avg_dpd = np.mean(dpds)
-        score += min(avg_dpd * 100, 30)  # 0.3 DPD = 30 points
-    
-    # Factor 3: Proxy variables (0-30 points)
-    if proxy_flags:
-        high_risk_proxies = sum(1 for p in proxy_flags if p.get('risk_level') == 'HIGH')
-        med_risk_proxies = sum(1 for p in proxy_flags if p.get('risk_level') == 'MEDIUM')
-        score += (high_risk_proxies * 10 + med_risk_proxies * 5)
-        score = min(score, 100)
-    
-    # Factor 4: Variation in group metrics (0-10 points)
-    if group_metrics:
-        variation = 0
-        for attr_metrics in group_metrics.values():
-            if isinstance(attr_metrics, dict):
-                if 'demographic_parity_difference' in attr_metrics:
-                    variation = max(variation, attr_metrics['demographic_parity_difference'])
-        score += variation * 20
-    
-    return min(score, 100)
-
-
-def _aggregate_equalized_odds(values: list) -> dict:
-    if not values:
-        return {
-            "true_positive_rate_difference": 0.0,
-            "false_positive_rate_difference": 0.0,
-        }
-
-    tpr_diffs = [v.get("true_positive_rate_difference", 0.0) for v in values]
-    fpr_diffs = [v.get("false_positive_rate_difference", 0.0) for v in values]
-    return {
-        "true_positive_rate_difference": round(float(np.mean(tpr_diffs)), 3),
-        "false_positive_rate_difference": round(float(np.mean(fpr_diffs)), 3),
-    }
-
-
-def _aggregate_predictive_parity(values: list) -> dict:
-    if not values:
-        return {
-            "positive_predictive_value_difference": 0.0,
-        }
-
-    diffs = [v.get("positive_predictive_value_difference", 0.0) for v in values]
-    return {
-        "positive_predictive_value_difference": round(float(np.mean(diffs)), 3),
-    }
-
-
-def _normalize_metric_keys(metrics: dict) -> dict:
-    normalized = dict(metrics)
-
-    # Top-level aliases for legacy and normalized consumers.
-    normalized.setdefault("disparate_impact_ratio", normalized.get("disparate_impact_avg", 1.0))
-    normalized.setdefault("demographic_parity_difference", normalized.get("demographic_parity_avg", 0.0))
-    normalized.setdefault("disparate_impact", normalized["disparate_impact_ratio"])
-    normalized.setdefault("demographic_parity", normalized["demographic_parity_difference"])
-
-    if "equalized_odds" not in normalized:
-        normalized["equalized_odds"] = {
-            "true_positive_rate_difference": 0.0,
-            "false_positive_rate_difference": 0.0,
-        }
-
-    if "predictive_parity" not in normalized:
-        normalized["predictive_parity"] = {
-            "positive_predictive_value_difference": 0.0,
-        }
-
-    # Keep per-group metrics accessible through the normalized keys too.
-    group_metrics = normalized.get("group_metrics", {})
-    for attr_metrics in group_metrics.values():
-        if isinstance(attr_metrics, dict):
-            attr_metrics.setdefault("disparate_impact_ratio", attr_metrics.get("disparate_impact", 1.0))
-            attr_metrics.setdefault("demographic_parity_difference", attr_metrics.get("demographic_parity", 0.0))
-            attr_metrics.setdefault("equalized_odds", {
-                "true_positive_rate_difference": 0.0,
-                "false_positive_rate_difference": 0.0,
-            })
-            attr_metrics.setdefault("predictive_parity", {
-                "positive_predictive_value_difference": 0.0,
-            })
-
-    return normalized
-
-
-def recommend_mitigations(metrics: dict, df: pd.DataFrame, 
-                         target_col: str, sensitive_cols: list) -> list:
-    """
-    PHASE 2: Recommend fairness mitigation strategies based on detected bias.
-    Uses Fairlearn and AIF360 best practices.
-    
-    Args:
-        metrics: Bias metrics from compute_bias_metrics()
-        df: Original dataset
-        target_col: Target column name
-        sensitive_cols: List of sensitive attributes
-    
-    Returns:
-        List of mitigation recommendations with priority and implementation guide
-    """
-    recommendations = []
-    risk_level = metrics.get('risk_level', 'UNKNOWN')
-    
-    # HIGH RISK: Implement aggressive mitigation
-    if risk_level == 'HIGH':
-        # Recommendation 1: Data reweighting (AIF360 Reweighing)
-        recommendations.append({
-            'priority': 'CRITICAL',
-            'category': 'Pre-processing',
-            'title': 'Apply Data Reweighting',
-            'description': 'Use AIF360 Reweighing algorithm to balance training samples across groups.',
-            'implementation': 'aif360.algorithms.preprocessing.Reweighing',
-            'expected_improvement': 'Reduces disparate impact by 20-40%',
-            'code_snippet': """
-from aif360.algorithms.preprocessing import Reweighing
-rw = Reweighing(unprivileged_groups=[{sensitive_attr: 0}],
-                 privileged_groups=[{sensitive_attr: 1}])
-dataset_transf = rw.fit_transform(dataset)
-            """,
-            'trade_offs': 'May slightly reduce overall accuracy'
-        })
-        
-        # Recommendation 2: Threshold optimization (Fairlearn)
-        recommendations.append({
-            'priority': 'CRITICAL',
-            'category': 'Post-processing',
-            'title': 'Optimize Decision Thresholds',
-            'description': 'Adjust prediction thresholds per demographic group to achieve demographic parity.',
-            'implementation': 'fairlearn.postprocessing.ThresholdOptimizer',
-            'expected_improvement': 'Reduces demographic parity difference to <5%',
-            'code_snippet': """
-from fairlearn.postprocessing import ThresholdOptimizer
-threshold_opt = ThresholdOptimizer(
-    estimator=model,
-    constraints='demographic_parity'
+from app.core.config import settings
+from app.core.errors import AuditError
+from app.models.audit_config import AuditConfig
+from app.services.csv_input import (
+    MAX_ENCODED_CELLS, MAX_FEATURE_LEVELS, column_profile, finite_number, numeric_column,
 )
-threshold_opt.fit(X_train, y_train, sensitive_features=sensitive_train)
-            """,
-            'trade_offs': 'Different thresholds per group may seem unfair to individuals'
-        })
-    
-    # MEDIUM RISK: Implement moderate mitigation
-    elif risk_level == 'MEDIUM':
-        recommendations.append({
-            'priority': 'HIGH',
-            'category': 'In-processing',
-            'title': 'Add Fairness Constraints to Model Training',
-            'description': 'Train model with fairness constraints using Fairlearn or AIF360.',
-            'implementation': 'fairlearn.reductions.ExponentiatedGradient',
-            'expected_improvement': 'Reduces bias while maintaining accuracy',
-            'code_snippet': """
-from fairlearn.reductions import ExponentiatedGradient, DemographicParity
-constraint = DemographicParity(difference_bound=0.1)
-mitigator = ExponentiatedGradient(estimator, constraints=constraint)
-mitigator.fit(X_train, y_train, sensitive_features=sensitive_train)
-            """,
-            'trade_offs': 'Requires model retraining, may reduce accuracy'
-        })
-        
-        recommendations.append({
-            'priority': 'HIGH',
-            'category': 'Feature Engineering',
-            'title': 'Remove Proxy Variables',
-            'description': 'Remove or transform features that proxy for protected attributes.',
-            'implementation': 'Feature selection and engineering',
-            'expected_improvement': 'Eliminates indirect discrimination',
-            'code_snippet': """
-# Remove high-correlation proxy features
-df_mitigated = df.drop(columns=['proxy_feature'])
+from app.services.fairness_metrics import SEED, aggregate, intersection_key
 
-# Or: Use low-correlation transformations
-df_mitigated['transformed'] = apply_fairness_transform(df['proxy_feature'])
-            """,
-            'trade_offs': 'May lose predictive information'
-        })
-    
-    # LOW RISK: Monitoring and documentation
-    if risk_level in ['LOW', 'MEDIUM', 'HIGH']:
-        recommendations.append({
-            'priority': 'ALWAYS',
-            'category': 'Governance',
-            'title': 'Implement Fairness Monitoring',
-            'description': 'Monitor fairness metrics continuously in production.',
-            'implementation': 'Custom monitoring pipeline',
-            'expected_improvement': 'Detects bias drift early',
-            'code_snippet': """
-# Monitor fairness metrics quarterly
-for sensitive_attr in sensitive_cols:
-    di = compute_disparate_impact(predictions, protected=sensitive_attr)
-    if di < 0.8:
-        alert_management('Disparate Impact violation detected')
-            """,
-            'trade_offs': 'None - always recommended'
-        })
-    
-    # Check for specific proxy issues
-    if metrics.get('proxy_flags'):
-        proxy_count = len(metrics['proxy_flags'])
-        proxy_features = ', '.join([p['feature'] for p in metrics.get('proxy_flags', [])][:3])
-        recommendations.append({
-            'priority': 'HIGH',
-            'category': 'Feature Engineering',
-            'title': f"Remove Detected Proxies ({proxy_count} features)",
-            'description': f"The following features correlate with protected attributes: {proxy_features}",
-            'implementation': 'Feature removal or decorrelation',
-            'expected_improvement': '30-50% reduction in proxy discrimination',
-            'code_snippet': """
-# Remove proxy variables
-proxy_features = ['zip_code', 'address']  # Examples
-df_clean = df.drop(columns=proxy_features)
-            """,
-            'trade_offs': 'May reduce model interpretability'
-        })
-    
-    # Check for high disparate impact
-    if metrics.get('disparate_impact_avg', 1.0) < 0.8:
-        recommendations.append({
-            'priority': 'CRITICAL',
-            'category': 'Model Retraining',
-            'title': 'Address Disparate Impact (80% Rule Violation)',
-            'description': 'Current DI ratio violates the 80% rule. Implement mitigation immediately.',
-            'implementation': 'AIF360 + Fairlearn combined approach',
-            'expected_improvement': 'DI > 0.8 (legal compliance)',
-            'code_snippet': """
-# Implement two-step mitigation
-# Step 1: Reweight training data
-df_reweighted = apply_reweighting(df, protected=sensitive_cols)
+ENGINE_VERSION = "2.0"
+HOLDOUT = 0.30
+MAX_GROUPS = 250
+FLOAT32_LIMIT = float(np.finfo(np.float32).max)
 
-# Step 2: Retrain with fairness constraints
-model = train_fair_model(df_reweighted, constraints='demographic_parity')
-            """,
-            'trade_offs': 'Requires retraining and validation'
-        })
-    
-    # Sort by priority (CRITICAL > HIGH > MEDIUM > ALWAYS)
-    priority_order = {'CRITICAL': 0, 'HIGH': 1, 'MEDIUM': 2, 'ALWAYS': 3}
-    recommendations = sorted(recommendations, 
-                             key=lambda x: priority_order.get(x['priority'], 99))
-    
-    return recommendations
+
+@dataclass
+class Prepared:
+    frame: pd.DataFrame
+    truth: pd.Series | None
+    decisions: pd.Series | None
+    scores: pd.Series | None
+    groups: pd.DataFrame
+    cluster: pd.Series | None
+    features: list[str]
+    retained: pd.Index
+    exclusions: dict
+
+
+@dataclass
+class Fitted:
+    pipeline: Pipeline
+    numeric: list[str]
+    features: list[str]
+    evaluation_rows: list[int]
+    training_rows: int
+
+
+def legacy_config(target: str, sensitive: list[str], domain: str) -> AuditConfig:
+    return AuditConfig(mode="baseline", outcome_column=target, sensitive_columns=sensitive,
+                       domain=domain, event_name="Positive outcome")
+
+
+def config_error(code, message, field, correction=None):
+    return AuditError(code, message, field, correction)
+
+
+def validate_roles(frame, config, *, legacy=False):
+    outcome, decision, score = config.outcome_column, config.prediction_column, config.score_column
+    if config.mode in {"outcomes", "baseline"} and (not outcome or decision or score):
+        raise config_error("outcome_role", "This mode requires one outcome column.", "outcome_column",
+                           "Set a target and clear the supplied predictions and scores.")
+    if config.mode == "decisions" and bool(decision) == bool(score):
+        raise config_error("decision_role", "Choose one decision or score column.", "prediction_column")
+    if score and config.score_threshold is None or not score and config.score_threshold is not None:
+        raise config_error("score_cutoff", "Set a finite cutoff only when using a score column.", "score_threshold")
+    if config.mode != "baseline" and (config.feature_columns is not None or config.ignored_columns is not None
+                                      or config.split_column or config.split_strategy != "stratified"):
+        raise config_error("baseline_roles", "Features and split choices apply to a baseline fit.", "feature_columns")
+    if config.mode == "baseline" and config.split_strategy != "stratified" and not config.split_column:
+        raise config_error("split_column", "Choose a person or time column for this split.", "split_column")
+    if config.split_strategy == "stratified" and config.split_column:
+        raise config_error("split_column", "Group and time splits use a split column.", "split_column")
+    if config.feature_columns is not None and config.ignored_columns is not None:
+        raise config_error("feature_policy", "Submit an allowlist or an ignore list.", "feature_columns")
+    protected = list(config.sensitive_columns)
+    roles = [column for column in [outcome, decision, score, *protected] if column]
+    roles += config.ignored_columns or []
+    roles += config.feature_columns or []
+    if len(roles) != len(set(roles)):
+        raise config_error("overlapping_roles", "A column can have only one audit role.", "sensitive_columns",
+                           "Assign each outcome, decision, sensitive attribute and feature a distinct role.")
+    all_names = roles + [name for name in [config.cluster_column, config.split_column] if name]
+    missing = sorted(set(all_names).difference(frame.columns))
+    if missing:
+        raise AuditError("missing_columns", "These columns were not found in the CSV.", "columns",
+                         "Use the canonical names returned by preview.",
+                         extra={"missing_columns": missing, "available_columns": frame.columns.tolist()})
+    for name in (config.split_column, config.cluster_column):
+        if name and name in (outcome, decision, score):
+            raise config_error("overlapping_roles", "A split or cluster column cannot contain the audited event.", "split_column")
+    if config.intersection and (len(set(config.intersection)) != 2 or not set(config.intersection) <= set(protected)):
+        raise config_error("intersection_columns", "Choose two distinct sensitive columns for the intersection.", "intersection")
+    valid_references = set(protected)
+    if config.intersection:
+        intersection = intersection_key(config.intersection)
+        while intersection in protected:
+            intersection = ":" + intersection
+        valid_references.add(intersection)
+    if not set(config.reference_groups) <= valid_references:
+        raise config_error("reference_attribute", "A reference group must belong to a selected attribute.", "reference_groups")
+    if not set(config.numeric_group_columns) <= set(protected):
+        raise config_error("numeric_groups", "Only selected sensitive columns can be marked numeric.", "numeric_group_columns")
+    for name, boundaries in config.group_bands.items():
+        if name not in protected or not 1 <= len(boundaries) <= 20 or sorted(set(boundaries)) != boundaries:
+            raise config_error("group_bands", "Use increasing, unique band boundaries for a sensitive column.", "group_bands")
+    if config.mode != "baseline":
+        return []
+    excluded = {outcome, *protected, config.split_column, config.cluster_column, *(config.ignored_columns or [])}
+    candidates = [name for name in frame.columns if name not in excluded]
+    if not legacy and config.feature_columns is None and config.ignored_columns is None:
+        raise config_error("feature_policy", "Approve features or submit the ignored columns.", "feature_columns")
+    features = config.feature_columns if config.feature_columns is not None else candidates
+    if not set(features) <= set(candidates):
+        raise config_error("overlapping_roles", "Split and cluster columns cannot be model inputs.", "feature_columns")
+    reviewed = set(config.reviewed_features)
+    alerts = {name: column_profile(frame[name], max_values=0)["alerts"] for name in features}
+    identifiers = [name for name in features if "likely_identifier_or_free_text" in alerts[name] and name not in reviewed]
+    if legacy:
+        features = [name for name in features if name not in identifiers]
+    elif identifiers:
+        raise AuditError("identifier_review", "Review likely identifiers or unique free text before fitting.", "reviewed_features",
+                         "Ignore these columns or explicitly approve them.", extra={"columns": identifiers})
+    if not features:
+        raise config_error("no_features", "Choose at least one usable feature.", "feature_columns",
+                           "Or run a dataset outcomes audit.")
+    return features
+
+
+def binary(series, label, field, *, legacy=False):
+    values = set(series.dropna().unique())
+    if len(values) > 2:
+        raise config_error("unsupported_labels", "Use a binary label with at most two distinct values.", field,
+                           "Map classes into two values before uploading, or choose a numeric score and cutoff.")
+    if label is None and legacy and values <= {"0", "1"}:
+        label = "1"
+    if label is None or not label.strip():
+        raise config_error("positive_label_required", "Choose the value that represents the positive event.", field)
+    if len(values) == 2 and label not in values:
+        raise config_error("unknown_positive_label", "The chosen positive value is absent from this column.", field)
+    return series.map(lambda value: None if value is None else int(value == label)).astype("Float64")
+
+
+def prepare(frame, config, *, legacy=False):
+    features = validate_roles(frame, config, legacy=legacy)
+    truth = (binary(frame[config.outcome_column], config.positive_label, "positive_label", legacy=legacy)
+             if config.outcome_column else None)
+    scores = decisions = None
+    if config.mode == "outcomes":
+        decisions = truth
+    if config.prediction_column:
+        decisions = binary(frame[config.prediction_column], config.decision_positive_label or config.positive_label,
+                           "decision_positive_label", legacy=legacy)
+    if config.score_column:
+        raw = frame[config.score_column]
+        scores = raw.map(finite_number).astype(float)
+        if (raw.notna() & scores.isna()).any():
+            raise config_error("invalid_scores", "Scores must be finite numbers.", "score_column",
+                               "Remove nonnumeric, infinite or NaN score values.")
+        decisions = threshold_decisions(scores, config.score_threshold, config.score_direction)
+
+    exclusions = {}
+    valid = pd.Series(True, index=frame.index)
+
+    def exclude(reason, missing):
+        exclusions[reason] = int((valid & missing).sum())
+        valid.loc[missing] = False
+
+    if config.mode in {"outcomes", "baseline"}:
+        exclude("missing_outcome", truth.isna())
+    if config.mode == "decisions":
+        exclude("missing_score" if scores is not None else "missing_decision", decisions.isna())
+    groups = frame[config.sensitive_columns].copy()
+    for column, boundaries in config.group_bands.items():
+        raw = groups[column]
+        numeric = raw.map(finite_number)
+        if (raw.notna() & numeric.isna()).any():
+            raise config_error("invalid_band_data", "Bands require finite numeric group values.", "group_bands")
+        formatted = [format(bound, ".15g") for bound in boundaries]
+        labels = [f"< {formatted[0]}", *(f"{a} to < {b}" for a, b in zip(formatted, formatted[1:])),
+                  f"≥ {formatted[-1]}"]
+        indices = np.searchsorted(boundaries, numeric.to_numpy(dtype=float), side="right")
+        groups[column] = pd.Series(np.asarray(labels, dtype=object)[indices], index=groups.index).where(numeric.notna())
+    missing_groups = groups.isna().any(axis=1)
+    if config.unknown_groups == "exclude":
+        exclude("missing_group", missing_groups)
+    else:
+        for column in groups:
+            name = "Unknown (missing)"
+            observed = set(groups[column].dropna())
+            while name in observed:
+                name += "*"
+            groups[column] = groups[column].fillna(name)
+    for column, reason in [(config.split_column, "missing_split"), (config.cluster_column, "missing_cluster")]:
+        if column:
+            exclude(reason, frame[column].isna())
+    retained = frame.index[valid]
+    if not len(retained):
+        raise config_error("no_complete_rows", "No rows are eligible with these column roles and missing-value settings.", "columns")
+    for column in groups:
+        if groups.loc[retained, column].nunique() > MAX_GROUPS:
+            raise config_error("group_cardinality", f"A sensitive column exceeds {MAX_GROUPS} groups.", "sensitive_columns",
+                               "Use numeric bands or choose a lower-cardinality attribute.")
+    if config.intersection and len(groups.loc[retained, list(config.intersection)].drop_duplicates()) > MAX_GROUPS:
+        raise config_error("intersection_cardinality", f"The intersection exceeds {MAX_GROUPS} groups.", "intersection")
+    cluster = config.cluster_column or (config.split_column if config.split_strategy == "group" else None)
+    return Prepared(frame, truth, decisions, scores, groups, frame[cluster] if cluster else None,
+                    features, retained, exclusions)
+
+
+def threshold_decisions(scores, cutoff, direction):
+    selected = scores.ge(cutoff) if direction == "at_or_above" else scores.le(cutoff)
+    return selected.astype("Float64").where(scores.notna())
+
+
+def split_rows(prepared, config):
+    retained = prepared.retained
+    y = prepared.truth.loc[retained].astype(int)
+    if y.nunique() != 2 or y.value_counts().min() < 2:
+        raise config_error("split_class_support", "A baseline requires at least two rows for each class.", "outcome_column",
+                           "Choose dataset outcomes or add more examples from the minority class.")
+    try:
+        if config.split_strategy == "group":
+            splitter = GroupShuffleSplit(n_splits=1, test_size=HOLDOUT, random_state=SEED)
+            train_ids, evaluation_ids = next(splitter.split(retained, y, prepared.frame.loc[retained, config.split_column]))
+            train, evaluation = retained[train_ids], retained[evaluation_ids]
+        elif config.split_strategy == "time":
+            times = pd.to_datetime(prepared.frame.loc[retained, config.split_column], format="mixed", errors="coerce", utc=True)
+            if times.isna().any():
+                raise config_error("invalid_split_time", "Some split times could not be parsed.", "split_column",
+                                   "Use ISO 8601 dates or timestamps.")
+            ordered = times.sort_values(kind="stable")
+            boundary = ordered.iloc[len(ordered) - math.ceil(len(ordered) * HOLDOUT)]
+            train, evaluation = ordered.index[ordered < boundary], ordered.index[ordered >= boundary]
+        else:
+            train, evaluation = train_test_split(retained, test_size=HOLDOUT, random_state=SEED, stratify=y)
+    except ValueError as exc:
+        raise config_error("split_class_support", "The requested holdout cannot support both classes.", "split_strategy",
+                           "Try dataset outcomes or provide more complete data.") from exc
+    if y.loc[train].nunique() < 2 or y.loc[evaluation].nunique() < 2:
+        raise config_error("split_class_support", "The selected split did not retain both classes in both subsets.",
+                           "split_strategy", "Choose a supported split or use dataset outcomes.")
+    return train, evaluation
+
+
+def model_frame(frame, features, numeric):
+    values = frame[features].copy()
+    for name in values:
+        if name in numeric:
+            numeric_values = values[name].map(finite_number).astype(float)
+            if numeric_values.abs().gt(FLOAT32_LIMIT).any():
+                raise config_error("model_numeric_range", "A numeric feature is outside the baseline's supported range.",
+                                   "feature_columns", "Scale large numeric values before fitting or prediction.")
+            values[name] = numeric_values
+        else:
+            values[name] = values[name].where(values[name].notna(), np.nan).astype(object)
+    return values
+
+
+def train_model(prepared, config):
+    train, evaluation = split_rows(prepared, config)
+    raw_train = prepared.frame.loc[train, prepared.features]
+    numeric = [name for name in prepared.features if numeric_column(raw_train[name])]
+    nominal = [name for name in prepared.features if name not in numeric]
+    category_counts = raw_train[nominal].nunique(dropna=False)
+    if (category_counts > MAX_FEATURE_LEVELS).any() or (
+        len(prepared.retained) * (len(numeric) + int(category_counts.sum())) > MAX_ENCODED_CELLS
+    ):
+        raise config_error("encoded_expansion", "The approved features would create too many encoded values.", "feature_columns",
+                           "Ignore high-cardinality columns or use fewer features.")
+    transform = ColumnTransformer([
+        ("numeric", SimpleImputer(strategy="median", keep_empty_features=True), numeric),
+        ("nominal", Pipeline([
+            ("impute", SimpleImputer(strategy="constant", fill_value="\x00", keep_empty_features=True)),
+            ("encode", OneHotEncoder(handle_unknown="ignore")),
+        ]), nominal),
+    ])
+    model = Pipeline([("features", transform), ("forest", RandomForestClassifier(
+        n_estimators=50, max_depth=10, random_state=SEED, n_jobs=1,
+    ))])
+    model.fit(model_frame(raw_train, prepared.features, numeric), prepared.truth.loc[train].astype(int))
+    return Fitted(model, numeric, prepared.features, evaluation.tolist(), len(train))
+
+
+def predict(fitted, frame, evaluation):
+    return pd.Series(fitted.pipeline.predict(model_frame(frame.loc[evaluation], fitted.features, fitted.numeric)),
+                     index=evaluation)
+
+
+def feature_evidence(fitted, frame, evaluation):
+    transform = fitted.pipeline.named_steps["features"]
+    forest = fitted.pipeline.named_steps["forest"]
+    nominal = [name for name in fitted.features if name not in fitted.numeric]
+    widths = [1] * len(fitted.numeric)
+    if nominal:
+        widths.extend(len(categories) for categories in transform.named_transformers_["nominal"]["encode"].categories_)
+    feature_map = {}
+    start = 0
+    for name, width in zip([*fitted.numeric, *nominal], widths):
+        feature_map[name] = {"start": start, "end_exclusive": start + width}
+        start += width
+    weights = forest.feature_importances_
+    method = "Random forest impurity importance (encoded columns summed per source feature)"
+    shap_state = "skipped"
+    observed = None
+    if settings.PARITY_ENABLE_SHAP:
+        try:
+            import shap
+            rows = evaluation[:100]
+            data = transform.transform(model_frame(frame.loc[rows], fitted.features, fitted.numeric))
+            data = data.toarray() if hasattr(data, "toarray") else data
+            raw = shap.TreeExplainer(forest).shap_values(data)
+            values = raw[1] if isinstance(raw, list) else np.asarray(raw)[..., 1] if np.ndim(raw) == 3 else raw
+            if np.shape(values) != data.shape or not np.isfinite(values).all():
+                raise ValueError("Unexpected SHAP output")
+            weights = np.abs(values).mean(axis=0)
+            shap_state = "computed"
+            observed = len(rows)
+            method = "Mean absolute TreeSHAP for the positive class (encoded weights summed per source feature)"
+        except Exception:
+            shap_state = "failed"
+    importance = [{"feature": name, "value": float(weights[span["start"]:span["end_exclusive"]].sum())}
+                  for name, span in feature_map.items()]
+    return {"method": method, "importance": sorted(importance, key=lambda row: (-row["value"], row["feature"])),
+            "encoded_feature_map": feature_map, "shap_status": shap_state, "shap_evaluated_rows": observed}
+
+
+def proxies(prepared, fitted, evaluation, config):
+    records = []
+    for column in config.sensitive_columns:
+        raw_group = prepared.groups.loc[evaluation, column]
+        group_numeric = column in config.numeric_group_columns and column not in config.group_bands and numeric_column(raw_group)
+        for feature in fitted.features:
+            pairs = pd.DataFrame({"feature": prepared.frame.loc[evaluation, feature], "group": raw_group}).dropna()
+            pair = {"feature": feature, "attribute": column, "n": len(pairs), "value": None,
+                    "threshold": 0.5, "flagged": False, "reason": "Requires variation in both variables."}
+            x_numeric = feature in fitted.numeric
+            if x_numeric and group_numeric:
+                pair["method"] = "Pearson correlation"
+                numeric = pairs.apply(lambda col: col.map(finite_number)).dropna()
+                pair["n"] = len(numeric)
+                if len(numeric) > 1 and numeric.nunique().min() > 1:
+                    pair["value"] = finite_number(numeric.corr().iloc[0, 1])
+            elif not x_numeric and not group_numeric:
+                pair["method"] = "Cramér’s V"
+                table = pd.crosstab(pairs["feature"], pairs["group"])
+                if not table.empty and min(table.shape) > 1:
+                    chi2 = chi2_contingency(table, correction=False)[0]
+                    pair["value"] = min(1.0, float(np.sqrt(chi2 / (len(pairs) * (min(table.shape) - 1)))))
+            else:
+                pair["method"] = "Numeric distributions by category"
+                number_name, category_name = ("feature", "group") if x_numeric else ("group", "feature")
+                pairs[number_name] = pairs[number_name].map(finite_number)
+                distribution = pairs.dropna().groupby(category_name)[number_name].agg(["size", "median"])
+                pair["n"] = int(distribution["size"].sum())
+                pair["distributions"] = [{"group": str(name), "count": int(row["size"]), "median": float(row["median"])}
+                                         for name, row in distribution.iterrows()]
+                pair["reason"] = "Distributions shown without a scalar association."
+                pair["threshold"] = None
+            if pair["value"] is not None:
+                pair["flagged"] = abs(pair["value"]) >= pair["threshold"]
+                pair["reason"] = None
+            records.append(pair)
+    return records
+
+
+def run_audit(frame, config, *, fitted=None, legacy=False, progress=lambda stage: None):
+    progress("validating")
+    prepared = prepare(frame, config, legacy=legacy)
+    if config.mode == "baseline":
+        progress("fitting")
+        fitted = fitted or train_model(prepared, config)
+    progress("evaluating")
+    evaluation = pd.Index(fitted.evaluation_rows) if fitted else prepared.retained
+    decisions = predict(fitted, frame, evaluation) if fitted else prepared.decisions
+    evaluation_truth = prepared.truth.loc[evaluation] if prepared.truth is not None else None
+    truth_count = int(evaluation_truth.notna().sum()) if evaluation_truth is not None else 0
+    results = aggregate(prepared.truth, decisions, prepared.groups, evaluation, config, cluster=prepared.cluster)
+    for attribute in results["attributes"]:
+        reference = config.reference_groups.get(attribute["id"])
+        if reference is not None and reference not in attribute["groups"]:
+            raise config_error("reference_group", "The chosen reference is absent from the evaluation population.",
+                               "reference_groups", "Choose an evaluated group or use the automatic reference.")
+    results.update({
+        "metric_version": 2,
+        "population": {"input_rows": len(frame), "retained_rows": len(prepared.retained),
+                       "training_rows": fitted.training_rows if fitted else 0, "evaluation_rows": len(evaluation),
+                       "observed_outcome_rows": truth_count,
+                       "matched_truth_rows": truth_count if config.mode != "outcomes" else 0,
+                       "missing_truth_pairs": len(evaluation) - truth_count if config.mode == "decisions" else 0,
+                       "exclusions": prepared.exclusions},
+        "method": {"prediction_source": "Parity random forest" if fitted else "Supplied score and cutoff" if config.score_column
+                   else "Supplied decisions" if config.prediction_column else "Observed dataset outcomes",
+                   "evaluation": config.split_strategy if fitted else "eligible source rows",
+                   "holdout_fraction": HOLDOUT if fitted else None, "seed": SEED if fitted else None,
+                   "engine": ENGINE_VERSION, "python": platform.python_version(), "pandas": pd.__version__,
+                   "scikit_learn": sklearn.__version__ if fitted else None,
+                   "intervals": {"confidence": 0.95, "replicates": config.bootstrap_samples, "seed": SEED,
+                                 "method": "Cluster percentile bootstrap" if prepared.cluster is not None
+                                 else "Paired percentile bootstrap stratified within each reported group",
+                                 "limitations": "Describes evaluation sampling only. Fitted models are held fixed. At least 80% defined draws are required."}},
+        "features": prepared.features,
+        "feature_evidence": feature_evidence(fitted, frame, evaluation) if fitted else None,
+        "proxy_evidence": proxies(prepared, fitted, evaluation, config) if fitted else [],
+        "warnings": [
+            "Each comparison measures this dataset and event. Associations do not establish causation.",
+            *([] if evaluation_truth is None or not truth_count or evaluation_truth.eq(1).any()
+              else ["The configured positive outcome has no observed examples in the evaluation population."]),
+            *([] if config.mode != "baseline" or config.split_strategy != "stratified"
+              else ["Row-level split assumes independent rows. Use a group or time split for repeated people or temporal data."]),
+            *([] if not any(group["small_group"] for attr in results["attributes"] for group in attr["groups"].values())
+              else ["Some groups contain fewer than ten rows or fall below your minimum support. Review their counts and intervals."]),
+        ],
+    })
+    return results, fitted
+
+
+def compute_bias_metrics(df, target_column, sensitive_columns):
+    """Compatibility entry point for the original baseline helper."""
+    frame = df.apply(lambda col: col.map(lambda value: str(value) if pd.notna(value) else None))
+    metrics, _ = run_audit(frame, legacy_config(target_column, sensitive_columns, "general"), legacy=True)
+    return metrics

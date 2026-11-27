@@ -1,150 +1,129 @@
-// src/context/AnalysisContext.tsx
-// Shared state across all app pages — avoids prop-drilling.
-// Stores: uploaded file, column selections, preview columns, analysis result.
+import {
+  createContext, useContext, useEffect, useState, type Dispatch, type ReactNode, type SetStateAction,
+} from 'react';
+import { useParams } from 'react-router';
+import { api, errorText } from '../services/api';
+import type { AuditConfig, Mode, Snapshot, Preview } from '../types/analysis';
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import type { AnalyzeResponse } from '../types/analysis';
+const KEY = 'parity.analysis.session.v2';
+const LEGACY_KEY = 'parity.analysis.session.v1';
+const ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
-const STORAGE_KEY = 'parity.analysis.session.v1';
-
-interface PersistedAnalysisState {
-  targetColumn: string;
-  sensitiveColumns: string[];
-  domain: string;
-  availableColumns: string[];
-  analysisResult: AnalyzeResponse | null;
-  demoDatasetFile: string | null;
+export function blankConfig(mode: Mode = 'outcomes', domain = 'general'): AuditConfig {
+  return {
+    version: 1, mode, domain, outcome_column: null, prediction_column: null, score_column: null,
+    positive_label: null, decision_positive_label: null, event_name: '', event_direction: 'neutral',
+    score_threshold: null, score_direction: 'at_or_above', sensitive_columns: [], feature_columns: null,
+    reviewed_features: [], unknown_groups: 'exclude', minimum_support: 1, bootstrap_samples: 200,
+    reference_groups: {}, intersection: null, numeric_group_columns: [], group_bands: {}, split_strategy: 'stratified',
+    split_column: null, cluster_column: null, retain_source: false,
+    screening: { selection_ratio_min: 0.8, selection_gap_max: 0.2, equalized_odds_max: 0.2,
+      precision_gap_max: 0.2, source: 'Parity example screening settings' },
+  };
 }
 
-function readPersistedState(): Partial<PersistedAnalysisState> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Partial<PersistedAnalysisState>;
-    return {
-      targetColumn: typeof parsed.targetColumn === 'string' ? parsed.targetColumn : '',
-      sensitiveColumns: Array.isArray(parsed.sensitiveColumns) ? parsed.sensitiveColumns.filter((value): value is string => typeof value === 'string') : [],
-      domain: typeof parsed.domain === 'string' ? parsed.domain : 'general',
-      availableColumns: Array.isArray(parsed.availableColumns) ? parsed.availableColumns.filter((value): value is string => typeof value === 'string') : [],
-      analysisResult: parsed.analysisResult ?? null,
-      demoDatasetFile: typeof parsed.demoDatasetFile === 'string' ? parsed.demoDatasetFile : null,
-    };
-  } catch {
-    return {};
-  }
-}
-
-interface AnalysisState {
-  // The original File object — kept in memory and re-sent on every API call
+interface Draft {
   file: File | null;
-  setFile: (f: File | null) => void;
-  demoDatasetFile: string | null;
-  setDemoDatasetFile: (file: string | null) => void;
-
-  // Column selections set on UploadPage
-  targetColumn: string;
-  setTargetColumn: (s: string) => void;
-  sensitiveColumns: string[];
-  setSensitiveColumns: (s: string[]) => void;
-  domain: string;
-  setDomain: (s: string) => void;
-
-  // All column names from /api/preview — shared with WhatIfExplorer
-  availableColumns: string[];
-  setAvailableColumns: (cols: string[]) => void;
-
-  // The analysis result from /api/analyze
-  analysisResult: AnalyzeResponse | null;
-  setAnalysisResult: (r: AnalyzeResponse | null) => void;
-
-  // Clear all state (e.g. when starting a new analysis)
-  reset: () => void;
+  config: AuditConfig;
+  preview: Preview | null;
 }
 
-const AnalysisContext = createContext<AnalysisState | null>(null);
+const emptyDraft: Draft = { file: null, config: blankConfig(), preview: null };
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && ID.test(value);
+}
+
+function readPersisted() {
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(KEY) ?? 'null');
+    if (record(value)) {
+      const selectedId = validId(value.id) ? value.id : null;
+      const jobId = validId(value.jobId) ? value.jobId : null;
+      return { selectedId, jobId };
+    }
+    const legacy: unknown = JSON.parse(sessionStorage.getItem(LEGACY_KEY) ?? 'null');
+    if (record(legacy) && record(legacy.analysisResult) && validId(legacy.analysisResult.analysis_id) &&
+        record(legacy.analysisResult.results) &&
+        (!record(legacy.analysisResult.persistence) || legacy.analysisResult.persistence.saved !== false)) {
+      return { selectedId: legacy.analysisResult.analysis_id, jobId: null };
+    }
+  } catch {
+    // The app can run with browser storage disabled.
+  }
+  return { selectedId: null, jobId: null };
+}
+
+interface State {
+  draft: Draft;
+  setDraft: Dispatch<SetStateAction<Draft>>;
+  audit: Snapshot | null;
+  selectedId: string | null;
+  selectAudit: (audit: Snapshot | null) => void;
+  jobId: string | null;
+  setJobId: Dispatch<SetStateAction<string | null>>;
+}
+
+const Context = createContext<State | null>(null);
 
 export function AnalysisProvider({ children }: { children: ReactNode }) {
-  const persisted = readPersistedState();
-  const [file, setFile] = useState<File | null>(null);
-  const [demoDatasetFile, setDemoDatasetFile] = useState<string | null>(persisted.demoDatasetFile ?? null);
-  const [targetColumn, setTargetColumn] = useState(persisted.targetColumn ?? '');
-  const [sensitiveColumns, setSensitiveColumns] = useState<string[]>(persisted.sensitiveColumns ?? []);
-  const [domain, setDomain] = useState(persisted.domain ?? 'general');
-  const [availableColumns, setAvailableColumns] = useState<string[]>(persisted.availableColumns ?? []);
-  const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(persisted.analysisResult ?? null);
-
-  const reset = () => {
-    setFile(null);
-    setDemoDatasetFile(null);
-    setTargetColumn('');
-    setSensitiveColumns([]);
-    setDomain('general');
-    setAvailableColumns([]);
-    setAnalysisResult(null);
-  };
+  const [restored] = useState(readPersisted);
+  const [draft, setDraft] = useState(emptyDraft);
+  const [audit, setAudit] = useState<Snapshot | null>(null);
+  const [selectedId, setSelectedId] = useState(restored.selectedId);
+  const [jobId, setJobId] = useState(restored.jobId);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
     try {
-      window.sessionStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          targetColumn,
-          sensitiveColumns,
-          domain,
-          availableColumns,
-          analysisResult,
-          demoDatasetFile,
-        } satisfies PersistedAnalysisState)
-      );
+      sessionStorage.setItem(KEY, JSON.stringify({ id: selectedId, jobId }));
     } catch {
-      // Ignore storage failures; the app still works without persistence.
+      // Session restore is optional.
     }
-  }, [targetColumn, sensitiveColumns, domain, availableColumns, analysisResult, demoDatasetFile]);
+  }, [selectedId, jobId]);
 
-  useEffect(() => {
-    if (!demoDatasetFile || file) return;
-    let cancelled = false;
+  function selectAudit(value: Snapshot | null) {
+    setAudit(value);
+    setSelectedId(value?.persistence.saved ? value.analysis_id : null);
+  }
 
-    async function hydrateDemoFile() {
-      try {
-        const res = await fetch(`/datasets/${demoDatasetFile}`);
-        if (!res.ok) return;
-        const blob = await res.blob();
-        if (cancelled) return;
-        setFile(new File([blob], demoDatasetFile, { type: 'text/csv' }));
-      } catch {
-        // Leave file null; the saved summary/selections remain recoverable.
-      }
-    }
-
-    void hydrateDemoFile();
-    return () => {
-      cancelled = true;
-    };
-  }, [demoDatasetFile, file]);
-
-  return (
-    <AnalysisContext.Provider
-      value={{
-        file, setFile,
-        demoDatasetFile, setDemoDatasetFile,
-        targetColumn, setTargetColumn,
-        sensitiveColumns, setSensitiveColumns,
-        domain, setDomain,
-        availableColumns, setAvailableColumns,
-        analysisResult, setAnalysisResult,
-        reset,
-      }}
-    >
-      {children}
-    </AnalysisContext.Provider>
-  );
+  return <Context.Provider value={{ draft, setDraft, audit, selectedId, selectAudit, jobId, setJobId }}>
+    {children}
+  </Context.Provider>;
 }
 
-export function useAnalysis(): AnalysisState {
-  const ctx = useContext(AnalysisContext);
-  if (!ctx) throw new Error('useAnalysis must be used inside <AnalysisProvider>');
-  return ctx;
+export function useAnalysis() {
+  const context = useContext(Context);
+  if (!context) throw new Error('Missing analysis provider');
+  return context;
+}
+
+export function useAudit() {
+  const { id } = useParams();
+  const { audit, selectedId } = useAnalysis();
+  const target = id ?? selectedId;
+  const cached = audit?.analysis_id === target || (!target && audit?.persistence.saved === false) ? audit : null;
+  const [response, setResponse] = useState<{ id: string; audit?: Snapshot; error?: string } | null>(null);
+
+  useEffect(() => {
+    if (!target || cached) return;
+    const controller = new AbortController();
+    api.audit(target, controller.signal).then(
+      value => setResponse({ id: target, audit: value }),
+      error => { if (!controller.signal.aborted) setResponse({ id: target, error: errorText(error) }); },
+    );
+    return () => controller.abort();
+  }, [target, cached]);
+
+  const current = response?.id === target ? response : null;
+  return { audit: cached ?? current?.audit ?? null, loading: Boolean(target && !cached && !current),
+    error: current?.error ?? null };
+}
+
+export function auditPath(audit: Snapshot, page?: 'details' | 'report' | 'whatif') {
+  const base = audit.persistence.saved ? `/app/analyses/${audit.analysis_id}` : '/app/analysis';
+  return page ? `${base}/${page}` : base;
 }

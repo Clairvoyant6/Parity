@@ -1,92 +1,98 @@
-from __future__ import annotations
-
 import json
-from typing import Any
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, delete, or_, select
 
-from app.models.analysis import Analysis
+from app.core.config import settings
+from app.models.analysis import Analysis, AuditSource, Scenario, utc_now
 
-
-def _json_default(value: Any):
-    if hasattr(value, "item"):
-        return value.item()
-    if hasattr(value, "isoformat"):
-        return value.isoformat()
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+SNAPSHOT_VERSION = 2
 
 
-def new_analysis_id() -> str:
-    return uuid4().hex
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def save_successful_analysis(
-    db: Session,
-    *,
-    analysis_id: str,
-    filename: str,
-    target_column: str,
-    sensitive_columns: list[str],
-    domain: str,
-    results: dict,
-) -> Analysis:
+def decode(value, default=None):
+    try:
+        return json.loads(value, parse_constant=lambda _: None) if value else default
+    except (ValueError, TypeError):
+        return default
+
+
+def iso(value):
+    return value.replace(tzinfo=UTC).isoformat() if value else None
+
+
+def persist(db, snapshot, data=None, model=None):
+    details = snapshot["results"]
+    config = snapshot["configuration"]
     record = Analysis(
-        analysis_id=analysis_id,
-        filename=filename,
-        target_column=target_column,
-        sensitive_columns_json=json.dumps(sensitive_columns),
-        domain=domain,
-        bias_risk_score=results.get("bias_risk_score"),
-        explanation=results.get("explanation"),
-        metrics_json=json.dumps(results, default=_json_default),
+        analysis_id=snapshot["analysis_id"], filename=snapshot["filename"],
+        target_column=config["outcome_column"] or config["prediction_column"] or config["score_column"],
+        sensitive_columns_json=encode(config["sensitive_columns"]), domain=config["domain"],
+        bias_risk_score=details.get("bias_risk_score"),
+        explanation=(details.get("explanation") or {}).get("text"),
+        metrics_json=encode(snapshot), created_at=datetime.fromisoformat(snapshot["created_at"]).replace(tzinfo=None),
+        snapshot_version=SNAPSHOT_VERSION, input_fingerprint=snapshot["input_fingerprint"],
     )
     db.add(record)
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    db.refresh(record)
+    db.flush()
+    if data is not None and config["retain_source"] and settings.PARITY_SOURCE_HOURS:
+        store_source(db, record.analysis_id, data, model)
     return record
 
 
-def list_analyses(db: Session) -> list[Analysis]:
-    return (
-        db.query(Analysis)
-        .order_by(Analysis.created_at.desc(), Analysis.id.desc())
-        .all()
-    )
+def store_source(db, analysis_id, data, model=None):
+    expires = utc_now() + timedelta(hours=settings.PARITY_SOURCE_HOURS)
+    db.merge(AuditSource(analysis_id=analysis_id, data=data, model=model, expires_at=expires))
 
 
-def get_analysis_by_id(db: Session, analysis_id: str) -> Analysis | None:
-    return db.query(Analysis).filter(Analysis.analysis_id == analysis_id).one_or_none()
+def get_source(db, analysis_id):
+    source = db.get(AuditSource, analysis_id)
+    return source if source is not None and source.expires_at > utc_now() else None
 
 
-def _load_json(payload: str | None, default):
-    if not payload:
-        return default
-    try:
-        return json.loads(payload)
-    except json.JSONDecodeError:
-        return default
+def purge_expired(db):
+    db.execute(delete(AuditSource).where(AuditSource.expires_at <= utc_now()))
 
 
-def analysis_summary(record: Analysis) -> dict:
-    return {
-        "analysis_id": record.analysis_id,
-        "filename": record.filename,
-        "target_column": record.target_column,
-        "sensitive_columns": record.sensitive_columns,
-        "domain": record.domain,
-        "bias_risk_score": record.bias_risk_score,
-        "created_at": record.created_at.isoformat() if record.created_at else None,
-    }
+def get_analysis(db, analysis_id):
+    return db.scalar(select(Analysis).where(Analysis.analysis_id == analysis_id))
 
 
-def analysis_detail(record: Analysis) -> dict:
-    return {
-        **analysis_summary(record),
-        "results": _load_json(record.metrics_json, {}),
-        "explanation": record.explanation,
-    }
+def summary(record):
+    payload = decode(record.metrics_json, {}) if record.snapshot_version == SNAPSHOT_VERSION else {}
+    config = (payload.get("configuration") or {}) if isinstance(payload, dict) else {}
+    return {"analysis_id": record.analysis_id, "filename": record.filename, "target_column": record.target_column,
+            "sensitive_columns": decode(record.sensitive_columns_json, []), "domain": record.domain,
+            "bias_risk_score": record.bias_risk_score, "created_at": iso(record.created_at),
+            "snapshot_version": record.snapshot_version or 1, "mode": config.get("mode"), "event_name": config.get("event_name")}
+
+
+def read_snapshot(record):
+    payload = decode(record.metrics_json, {})
+    if record.snapshot_version == SNAPSHOT_VERSION and isinstance(payload, dict) and payload.get("configuration"):
+        return {**payload, "persistence": {"saved": True, "warning": None}}
+    return {**summary(record), "status": "success", "results": payload if isinstance(payload, dict) else {},
+            "configuration": None, "input_fingerprint": None, "provenance": None, "explanation": record.explanation,
+            "legacy_note": "Historical audit. Its original values are retained. Evaluation and metric provenance are unavailable.",
+            "persistence": {"saved": True, "warning": None}}
+
+
+def history(db, limit, before=None):
+    cursor = get_analysis(db, before) if before else None
+    query = select(Analysis)
+    if cursor:
+        query = query.where(or_(Analysis.created_at < cursor.created_at,
+                               and_(Analysis.created_at == cursor.created_at, Analysis.analysis_id < cursor.analysis_id)))
+    return db.scalars(query.order_by(Analysis.created_at.desc(), Analysis.analysis_id.desc()).limit(limit + 1)).all()
+
+
+def save_scenario(db, analysis_id, payload):
+    scenario_id = uuid4().hex
+    now = utc_now()
+    value = {**payload, "scenario_id": scenario_id, "analysis_id": analysis_id, "created_at": iso(now)}
+    db.add(Scenario(scenario_id=scenario_id, analysis_id=analysis_id, created_at=now, snapshot_json=encode(value)))
+    return value

@@ -1,0 +1,29 @@
+name: Parity checks
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+      - run: python -m venv backend/.venv
+      - run: backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt
+      - run: backend/.venv/bin/python -m pytest backend/tests -q
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - run: docker build -t parity-ci .
+      - name: Smoke-test the production image
+        run: |
+          docker run -d --name parity-ci -p 127.0.0.1:8090:8080 parity-ci
+          trap 'docker rm -f parity-ci' EXIT
+          backend/.venv/bin/python scripts/smoke_deployment.py http://127.0.0.1:8090

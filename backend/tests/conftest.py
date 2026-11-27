@@ -1,39 +1,44 @@
-from __future__ import annotations
-
-import importlib
 import sys
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
-if str(BACKEND_ROOT) not in sys.path:
-    sys.path.insert(0, str(BACKEND_ROOT))
-
-
-@pytest.fixture()
+@pytest.fixture
 def client(tmp_path, monkeypatch):
-    db_path = tmp_path / "test.db"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+    from app.core import database
+    from main import app
+    import main
 
-    for module_name in [
-        "main",
-        "app.api.routes",
-        "app.services.analysis_repository",
-        "app.services.dataset_catalog",
-        "app.models.analysis",
-        "app.core.database",
-        "app.core.config",
-    ]:
-        sys.modules.pop(module_name, None)
+    url = make_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    engine = database.make_engine(url)
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(database, "url", url)
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
+    monkeypatch.setattr(main.Worker, "start", lambda _self: None)
+    monkeypatch.setattr(main.Worker, "stop", lambda _self: None)
+    with TestClient(app, raise_server_exceptions=True) as test_client:
+        yield test_client
+    engine.dispose()
 
-    config = importlib.import_module("app.core.config")
-    database = importlib.import_module("app.core.database")
-    importlib.import_module("app.models.analysis")
 
-    database.Base.metadata.create_all(bind=database.engine)
-    main_module = importlib.import_module("main")
+@pytest.fixture
+def golden():
+    records = ["label,decision,region"]
+    for name, counts in [("A", (6, 2, 8, 4)), ("B", (3, 1, 9, 7))]:
+        for (truth, decision), n in zip(((1, 1), (0, 1), (0, 0), (1, 0)), counts):
+            records.extend([f"{truth},{decision},{name}"] * n)
+    return "\n".join(records).encode()
 
-    return TestClient(main_module.app)
+
+@pytest.fixture
+def decision_config():
+    return {"mode": "decisions", "outcome_column": "label", "prediction_column": "decision",
+            "positive_label": "1", "decision_positive_label": "1", "event_name": "Referred for review",
+            "event_direction": "adverse", "sensitive_columns": ["region"]}
